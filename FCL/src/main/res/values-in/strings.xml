@@ -428,10 +428,6 @@
     <string name="game_crash_reason_illegal_access_error">Gimnya mengalami crash karena beberapa mod.\nJika Anda tahu: %1$s, Anda dapat menghapus mod tersebut dan mencoba lagi.</string>
     <string name="game_crash_reason_optifine_is_not_compatible_with_forge">Game saat ini mengalami crash karena OptiFine tidak kompatibel dengan versi Forge saat ini.</string>
     <string name="game_crash_reason_mod_files_are_decompressed">Permainan saat ini tidak dapat dilanjutkan karena file Mod telah diekstrak.\nSilakan letakkan seluruh file Mod langsung ke dalam folder Mod!\nJika mengekstrak menyebabkan kesalahan dalam permainan, silakan hapus Mod yang telah diekstrak di folder Mod, lalu mulai permainan.</string>
-    <string name="quark_promo_start">Mulai Permainan</string>
-    <string name="quark_promo_open">Buka Quark Drive</string>
-    <string name="quark_promo_message">Ini adalah peluncuran game ke-%1$d Anda!\n\nJika FCL bermanfaat bagi Anda, silakan luangkan waktu sejenak untuk membuka Quark Drive, mendaftar atau masuk, dan ketuk tombol Simpan ke Drive (tidak perlu mengunduh). Itu akan sangat berarti bagi kami. Terima kasih banyak!</string>
-    <string name="quark_promo_title">Dukungan FCL</string>
     <string name="animation_spin_jump">Lompatan Berputar</string>
     <string name="animation_hands_up_jumping">Melompat dengan Tangan Terangkat</string>
     <string name="animation_hands_up_running">Lari dengan Tangan Terangkat</string>

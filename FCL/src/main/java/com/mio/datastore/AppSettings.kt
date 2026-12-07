@@ -30,13 +30,6 @@ data class GuidePreference(
     val shownTags: List<String> = emptyList(),
 )
 
-@Serializable
-data class LaunchCountSetting(
-    val totalLaunchCount: Int = 0,
-    val pityCounter: Int = 0,
-    val pendingPopup: Boolean = false,
-)
-
 /**
  * 模组列表排序字段：DEFAULT 为扫描加载顺序（增量显示），其余为手动排序维度（全量加载后排序显示）
  */
@@ -111,7 +104,6 @@ data class VersionPinPreference(
 data class AppSettingsPreference(
     val gameItemBar: GameItemBarSetting = GameItemBarSetting(slideSelection = true, doubleTapSwapHands = true),
     val guide: GuidePreference = GuidePreference(),
-    val launchCount: LaunchCountSetting = LaunchCountSetting(),
     val modSort: ModSortPreference = ModSortPreference(),
     val plugin: PluginPreference = PluginPreference(),
     val skinAnimation: SkinAnimationSetting = SkinAnimationSetting(),
@@ -144,7 +136,6 @@ object AppSettingsSerializer : Serializer<AppSettingsPreference> {
 private val LEGACY_FILE_NAMES = listOf(
     "game_item_bar_settings.json",
     "guide_settings.json",
-    "launch_count_settings.json",
     "mod_sort_settings.json",
     "plugin_settings.json",
     "skin_animation_settings.json",
@@ -177,7 +168,6 @@ private class LegacySettingsMigration(context: Context) : DataMigration<AppSetti
         return currentData.copy(
             gameItemBar = readLegacy<GameItemBarSetting>("game_item_bar_settings.json") ?: currentData.gameItemBar,
             guide = readLegacy<GuidePreference>("guide_settings.json") ?: currentData.guide,
-            launchCount = readLegacy<LaunchCountSetting>("launch_count_settings.json") ?: currentData.launchCount,
             modSort = readLegacy<ModSortPreference>("mod_sort_settings.json") ?: currentData.modSort,
             plugin = readLegacy<PluginPreference>("plugin_settings.json") ?: currentData.plugin,
             skinAnimation = readLegacy<SkinAnimationSetting>("skin_animation_settings.json") ?: currentData.skinAnimation,
