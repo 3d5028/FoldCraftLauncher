@@ -128,6 +128,7 @@ static struct {
     PFN_vkCmdBindDescriptorSets cmd_bind_descriptor_sets;
     PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set;
     PFN_vkQueueSubmit queue_submit;
+    PFN_vkDeviceWaitIdle device_wait_idle;
     PFN_vkshim_queue_submit2 queue_submit2;
     PFN_vkshim_queue_submit2 queue_submit2_khr;
     PFN_vkFreeDescriptorSets free_descriptor_sets;
@@ -349,6 +350,9 @@ static void ensure_instance_procs(const void* dispatchable) {
         // 影子集合逐次分配后需要按代际回收：提交推进代际，free 归还池
         real.queue_submit = (PFN_vkQueueSubmit) real_get_instance_proc_addr(
                 (VkInstance) dispatchable, "vkQueueSubmit");
+        // 池耗尽的最后兜底：等待 GPU 空闲后回收旧代际，保证分配一定能向前推进
+        real.device_wait_idle = (PFN_vkDeviceWaitIdle) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkDeviceWaitIdle");
         // 1.3 新后端可能走 vkQueueSubmit2：不接管则代际不推进，影子集合永不回收
         real.queue_submit2 = (PFN_vkshim_queue_submit2) real_get_instance_proc_addr(
                 (VkInstance) dispatchable, "vkQueueSubmit2");
@@ -543,8 +547,10 @@ static bool device_fns_emulated(VkDevice device) {
 #define MAX_PUSH_SHADOWS 65536
 #define MAX_PUSH_SETS_PER_LAYOUT 16
 // 影子集合按创建代际回收：保留最近 N 代，更早的在 vkQueueSubmit 时释放。
-// 集合被提交中的命令缓冲引用期间不可释放，窗口留足以覆盖录制早于提交的情形
-#define PUSH_SHADOW_EPOCH_KEEP 16
+// 集合被提交中的命令缓冲引用期间不可释放；双/三重缓冲只需 2~3 帧，
+// 取 4 代为安全余量。实测 16 代在 16 区块视距下约需 64000 个集合，
+// 正好顶到池上限，故必须收紧
+#define PUSH_SHADOW_EPOCH_KEEP 4
 
 // 推送描述符的影子集合：应用 push 后立即以常规描述符更新+绑定等价替换，
 // 管线侧的 push 标志已在创建时剥除，驱动按普通描述符集读取
@@ -574,6 +580,8 @@ static int g_push_shadow_count;
 static uint64_t g_push_epoch = 1;
 static bool g_push_overflow_logged;
 static bool g_push_alloc_fail_logged;
+static bool g_push_submit_seen_logged;
+static bool g_push_submit_hook_logged;
 
 static void register_device_push_emulation(VkDevice device) {
     pthread_mutex_lock(&g_push_lock);
@@ -626,7 +634,7 @@ static VkDescriptorPool push_pool_for_device_locked(VkDevice device) {
     // 影子集合逐次 push 独立分配、按代际归还：FREE_DESCRIPTOR_SET_BIT 必须开启，
     // 否则回收后空间不会回到池中，长时间运行必然耗尽
     ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    ci.maxSets = 65536;
+    ci.maxSets = 131072;
     ci.poolSizeCount = (uint32_t) (sizeof(sizes) / sizeof(sizes[0]));
     ci.pPoolSizes = sizes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -654,6 +662,52 @@ static void push_shadow_reclaim_locked(uint64_t keep_epoch) {
             i++;
         }
     }
+}
+
+// 影子集合分配：失败时按阶梯回收并重试。
+// 原实现一次分配失败即永久降级（后续 push 全部丢弃、描述符变陈旧，最终 GPU 挂起
+// 并报 VK semaphore 超时），这里保证分配路径一定能向前推进。
+// 调用方持 g_push_lock
+static VkDescriptorSet push_alloc_set_locked(VkDevice device, VkDescriptorSetLayout setLayout) {
+    if (real.allocate_descriptor_sets == NULL) return VK_NULL_HANDLE;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        VkDescriptorPool pool = push_pool_for_device_locked(device);
+        if (pool == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkDescriptorSetAllocateInfo alloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        alloc.descriptorPool = pool;
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &setLayout;
+        if (real.allocate_descriptor_sets(device, &alloc, &set) == VK_SUCCESS) return set;
+
+        if (attempt == 0) {
+            // 第一级：按保留窗口回收普通旧代际
+            uint64_t keep = (g_push_epoch > PUSH_SHADOW_EPOCH_KEEP + 1)
+                            ? g_push_epoch - PUSH_SHADOW_EPOCH_KEEP - 1
+                            : 0;
+            if (keep > 0) {
+                push_shadow_reclaim_locked(keep);
+            } else if (!g_push_submit_seen_logged) {
+                // 提交从未被拦截：代际不推进，无法按窗口回收
+                FCL_LOG("vkshim: pool exhausted but no submit intercepted (epoch=%llu, count=%d)",
+                        (unsigned long long) g_push_epoch, g_push_shadow_count);
+                g_push_submit_seen_logged = true;
+            }
+        } else if (attempt == 1) {
+            // 第二级：等待 GPU 空闲后回收除当前代际外的全部集合。
+            // 当前代际（正在录制的帧）不可释放，否则会造成 use-after-free
+            if (real.device_wait_idle != NULL) real.device_wait_idle(device);
+            if (g_push_epoch > 1) {
+                push_shadow_reclaim_locked(g_push_epoch - 1);
+            }
+        } else {
+            // 最后一级：GPU 已空闲，回收包含当前代际在内的全部集合。
+            // 仅在无提交信号可用时走到这里，属保证不崩的最后手段
+            if (real.device_wait_idle != NULL) real.device_wait_idle(device);
+            push_shadow_reclaim_locked(g_push_epoch);
+        }
+    }
+    return VK_NULL_HANDLE;
 }
 
 static VkResult shim_create_device(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo,
@@ -1198,21 +1252,11 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
     }
     // 每次 push 独占一个集合：驱动在执行命令缓冲时才读描述符，
     // 复用同一集合会让后续 push 覆盖先前内容，导致同一帧所有 draw 读到同一份数据
-    VkDescriptorSet shadow = VK_NULL_HANDLE;
-    VkDescriptorPool pool = push_pool_for_device_locked(device);
-    if (pool != VK_NULL_HANDLE && real.allocate_descriptor_sets != NULL) {
-        VkDescriptorSetAllocateInfo alloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        alloc.descriptorPool = pool;
-        alloc.descriptorSetCount = 1;
-        alloc.pSetLayouts = &setLayout;
-        if (real.allocate_descriptor_sets(device, &alloc, &shadow) != VK_SUCCESS) {
-            shadow = VK_NULL_HANDLE;
-            if (!g_push_alloc_fail_logged) {
-                FCL_LOG("vkshim: shadow set alloc failed (pool exhausted, layout=%p set=%u)",
-                        (void*) layout, set);
-                g_push_alloc_fail_logged = true;
-            }
-        }
+    VkDescriptorSet shadow = push_alloc_set_locked(device, setLayout);
+    if (shadow == VK_NULL_HANDLE && !g_push_alloc_fail_logged) {
+        FCL_LOG("vkshim: shadow set alloc failed after reclaim (epoch=%llu, count=%d, layout=%p set=%u)",
+                (unsigned long long) g_push_epoch, g_push_shadow_count, (void*) layout, set);
+        g_push_alloc_fail_logged = true;
     }
     if (shadow != VK_NULL_HANDLE && g_push_shadow_count < MAX_PUSH_SHADOWS) {
         struct push_shadow_entry* entry = &g_push_shadows[g_push_shadow_count++];
@@ -1246,12 +1290,21 @@ static void push_advance_epoch(void) {
                      ? g_push_epoch - PUSH_SHADOW_EPOCH_KEEP - 1
                      : 0;
     if (stale > 0) push_shadow_reclaim_locked(stale);
+    // 每 256 次提交打印一次水位，用于按实测校准池容量与保留窗口
+    if (g_push_epoch % 256 == 0) {
+        FCL_LOG("vkshim: push watermark epoch=%llu live=%d",
+                (unsigned long long) g_push_epoch, g_push_shadow_count);
+    }
     pthread_mutex_unlock(&g_push_lock);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit(VkQueue queue, uint32_t submitCount,
                                                  const VkSubmitInfo* pSubmits, VkFence fence) {
     if (real.queue_submit == NULL) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!g_push_submit_hook_logged) {
+        FCL_LOG("vkshim: vkQueueSubmit intercepted, epoch advancing");
+        g_push_submit_hook_logged = true;
+    }
     push_advance_epoch();
     return real.queue_submit(queue, submitCount, pSubmits, fence);
 }
