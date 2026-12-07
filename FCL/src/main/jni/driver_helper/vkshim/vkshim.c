@@ -116,6 +116,7 @@ static struct {
     PFN_vkCreateComputePipelines create_compute_pipelines;
     PFN_vkCreateDescriptorSetLayout create_descriptor_set_layout;
     PFN_vkCreatePipelineLayout create_pipeline_layout;
+    PFN_vkDestroyPipelineLayout destroy_pipeline_layout;
     PFN_vkCreateDescriptorPool create_descriptor_pool;
     PFN_vkAllocateDescriptorSets allocate_descriptor_sets;
     PFN_vkUpdateDescriptorSets update_descriptor_sets;
@@ -154,6 +155,8 @@ static VkResult shim_create_descriptor_set_layout(VkDevice device, const VkDescr
                                                   VkDescriptorSetLayout* pSetLayout);
 static VkResult shim_create_pipeline_layout(VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
                                             const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout);
+static void shim_destroy_pipeline_layout(VkDevice device, VkPipelineLayout pipelineLayout,
+                                         const VkAllocationCallbacks* pAllocator);
 static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
                                          VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
                                          const VkWriteDescriptorSet* pDescriptorWrites);
@@ -315,6 +318,8 @@ static void ensure_instance_procs(const void* dispatchable) {
                 (VkInstance) dispatchable, "vkCreateDescriptorSetLayout");
         real.create_pipeline_layout = (PFN_vkCreatePipelineLayout) real_get_instance_proc_addr(
                 (VkInstance) dispatchable, "vkCreatePipelineLayout");
+        real.destroy_pipeline_layout = (PFN_vkDestroyPipelineLayout) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkDestroyPipelineLayout");
         real.create_descriptor_pool = (PFN_vkCreateDescriptorPool) real_get_instance_proc_addr(
                 (VkInstance) dispatchable, "vkCreateDescriptorPool");
         real.allocate_descriptor_sets = (PFN_vkAllocateDescriptorSets) real_get_instance_proc_addr(
@@ -504,9 +509,13 @@ static bool device_fns_emulated(VkDevice device) {
 }
 
 // ---------- VK_KHR_push_descriptor 模拟状态 ----------
+// 容量：MC 26.2+ 的 renderpearl 管线会创建数百至数千个 pipeline layout，
+// 原 64/256 的固定上限会提前打满，导致后续布局不被跟踪、
+// push 更新被静默丢弃（表现为 3376 次 dropped 与画面损坏）。
+// 这里按“远超实际用量”的数量给定，仍为静态数组，避免引入动态分配与失败路径。
 #define MAX_PUSH_DEVICES 8
-#define MAX_PUSH_LAYOUTS 64
-#define MAX_PUSH_SHADOWS 256
+#define MAX_PUSH_LAYOUTS 4096
+#define MAX_PUSH_SHADOWS 16384
 #define MAX_PUSH_SETS_PER_LAYOUT 16
 
 // 推送描述符的影子集合：应用 push 后立即以常规描述符更新+绑定等价替换，
@@ -818,6 +827,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
             return (PFN_vkVoidFunction) &shim_create_descriptor_set_layout;
         } else if (strcmp(pName, "vkCreatePipelineLayout") == 0) {
             return (PFN_vkVoidFunction) &shim_create_pipeline_layout;
+        } else if (strcmp(pName, "vkDestroyPipelineLayout") == 0) {
+            return (PFN_vkVoidFunction) &shim_destroy_pipeline_layout;
         } else if (strcmp(pName, "vkCmdPushDescriptorSetKHR") == 0) {
             return (PFN_vkVoidFunction) &shim_cmd_push_descriptor_set;
         }
@@ -838,6 +849,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, co
     }
     if (strcmp(pName, "vkCreatePipelineLayout") == 0) {
         return (PFN_vkVoidFunction) &shim_create_pipeline_layout;
+    }
+    if (strcmp(pName, "vkDestroyPipelineLayout") == 0) {
+        return (PFN_vkVoidFunction) &shim_destroy_pipeline_layout;
     }
     if (strcmp(pName, "vkCmdPushDescriptorSetKHR") == 0) {
         return (PFN_vkVoidFunction) &shim_cmd_push_descriptor_set;
@@ -1044,10 +1058,43 @@ static VkResult shim_create_pipeline_layout(VkDevice device, const VkPipelineLay
             entry->setLayouts[i] = pCreateInfo->pSetLayouts[i];
         }
     } else {
-        FCL_LOG("vkshim: push layout table full, tracking disabled (layout=%p)", (void*) *pPipelineLayout);
+        FCL_LOG("vkshim: push layout table full (%d), tracking disabled (layout=%p)", MAX_PUSH_LAYOUTS, (void*) *pPipelineLayout);
     }
     pthread_mutex_unlock(&g_push_lock);
     return result;
+}
+
+// vkDestroyPipelineLayout：回收布局登记，避免长生命周期应用把表填满
+// （MC 26.2+ 的 renderpearl 管线会反复创建/销毁 pipeline layout）。
+// 用末尾元素填补空洞，保持数组紧凑；同时清理该布局下的影子集合登记。
+static void shim_destroy_pipeline_layout(VkDevice device, VkPipelineLayout pipelineLayout,
+                                         const VkAllocationCallbacks* pAllocator) {
+    ensure_instance_procs(device);
+    if (pipelineLayout != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&g_push_lock);
+        for (int i = 0; i < g_push_layout_count; i++) {
+            if (g_push_layouts[i].layout == pipelineLayout) {
+                g_push_layout_count--;
+                if (i != g_push_layout_count) {
+                    g_push_layouts[i] = g_push_layouts[g_push_layout_count];
+                }
+                break;
+            }
+        }
+        for (int i = 0; i < g_push_shadow_count; i++) {
+            if (g_push_shadows[i].layout == pipelineLayout) {
+                g_push_shadow_count--;
+                if (i != g_push_shadow_count) {
+                    g_push_shadows[i] = g_push_shadows[g_push_shadow_count];
+                }
+                i--;  // 补位元素未检查，需重新检查当前下标
+            }
+        }
+        pthread_mutex_unlock(&g_push_lock);
+    }
+    if (real.destroy_pipeline_layout != NULL) {
+        real.destroy_pipeline_layout(device, pipelineLayout, pAllocator);
+    }
 }
 
 // VK_KHR_push_descriptor 模拟：把 push 翻译为“更新影子集合 + 立即绑定”。
@@ -1104,6 +1151,9 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
             g_push_shadows[g_push_shadow_count].set = set;
             g_push_shadows[g_push_shadow_count].shadow = shadow;
             g_push_shadow_count++;
+        } else if (shadow != VK_NULL_HANDLE) {
+            FCL_LOG("vkshim: push shadow table full (%d), descriptor not tracked (layout=%p set=%u)",
+                    MAX_PUSH_SHADOWS, (void*) layout, set);
         }
     }
 
