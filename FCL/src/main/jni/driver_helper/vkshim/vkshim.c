@@ -102,6 +102,11 @@ static PFN_vkGetInstanceProcAddr real_get_instance_proc_addr;
 static PFN_vkGetDeviceProcAddr real_get_device_proc_addr;
 
 // 加载器返回的实例级桩按传入句柄分派，跨实例通用，解析一次即可
+// Vulkan 1.3 的 vkQueueSubmit2 与 KHR 别名同签名：pSubmits 指向的结构类型不同，
+// ABI 上均为指针，故用 const void* 承接，避免依赖具体 NDK 头版本
+typedef VkResult (VKAPI_PTR *PFN_vkshim_queue_submit2)(VkQueue queue, uint32_t submitCount,
+                                                       const void* pSubmits, VkFence fence);
+
 static struct {
     PFN_vkEnumeratePhysicalDevices enumerate_physical_devices;
     PFN_vkEnumerateDeviceExtensionProperties enumerate_device_extension_properties;
@@ -122,6 +127,10 @@ static struct {
     PFN_vkUpdateDescriptorSets update_descriptor_sets;
     PFN_vkCmdBindDescriptorSets cmd_bind_descriptor_sets;
     PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set;
+    PFN_vkQueueSubmit queue_submit;
+    PFN_vkshim_queue_submit2 queue_submit2;
+    PFN_vkshim_queue_submit2 queue_submit2_khr;
+    PFN_vkFreeDescriptorSets free_descriptor_sets;
 } real;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -160,6 +169,12 @@ static void shim_destroy_pipeline_layout(VkDevice device, VkPipelineLayout pipel
 static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
                                          VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
                                          const VkWriteDescriptorSet* pDescriptorWrites);
+VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit(VkQueue queue, uint32_t submitCount,
+                                                 const VkSubmitInfo* pSubmits, VkFence fence);
+VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit2(VkQueue queue, uint32_t submitCount,
+                                                  const void* pSubmits, VkFence fence);
+VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit2_khr(VkQueue queue, uint32_t submitCount,
+                                                      const void* pSubmits, VkFence fence);
 
 static bool extension_list_contains(const VkExtensionProperties* list, uint32_t count, const char* name) {
     for (uint32_t i = 0; i < count; i++) {
@@ -331,6 +346,16 @@ static void ensure_instance_procs(const void* dispatchable) {
         // 驱动不支持 push_descriptor 时加载器可能返回 NULL，仅原生设备直通时需要
         real.cmd_push_descriptor_set = (PFN_vkCmdPushDescriptorSetKHR) real_get_instance_proc_addr(
                 (VkInstance) dispatchable, "vkCmdPushDescriptorSetKHR");
+        // 影子集合逐次分配后需要按代际回收：提交推进代际，free 归还池
+        real.queue_submit = (PFN_vkQueueSubmit) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkQueueSubmit");
+        // 1.3 新后端可能走 vkQueueSubmit2：不接管则代际不推进，影子集合永不回收
+        real.queue_submit2 = (PFN_vkshim_queue_submit2) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkQueueSubmit2");
+        real.queue_submit2_khr = (PFN_vkshim_queue_submit2) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkQueueSubmit2KHR");
+        real.free_descriptor_sets = (PFN_vkFreeDescriptorSets) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkFreeDescriptorSets");
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -515,8 +540,11 @@ static bool device_fns_emulated(VkDevice device) {
 // 这里按“远超实际用量”的数量给定，仍为静态数组，避免引入动态分配与失败路径。
 #define MAX_PUSH_DEVICES 8
 #define MAX_PUSH_LAYOUTS 4096
-#define MAX_PUSH_SHADOWS 16384
+#define MAX_PUSH_SHADOWS 65536
 #define MAX_PUSH_SETS_PER_LAYOUT 16
+// 影子集合按创建代际回收：保留最近 N 代，更早的在 vkQueueSubmit 时释放。
+// 集合被提交中的命令缓冲引用期间不可释放，窗口留足以覆盖录制早于提交的情形
+#define PUSH_SHADOW_EPOCH_KEEP 16
 
 // 推送描述符的影子集合：应用 push 后立即以常规描述符更新+绑定等价替换，
 // 管线侧的 push 标志已在创建时剥除，驱动按普通描述符集读取
@@ -526,10 +554,13 @@ struct push_layout_entry {
     uint32_t setCount;
     VkDescriptorSetLayout setLayouts[MAX_PUSH_SETS_PER_LAYOUT];
 };
+// 每次 push 必须独占一个集合：驱动在命令缓冲执行时才读取描述符内容，
+// 若按 (layout, set) 复用同一集合，同一帧内后一次 push 会覆盖前一次，
+// 该帧所有 draw 便读到同一份描述符（地形全黑、UI 元素错位的直接原因）
 struct push_shadow_entry {
-    VkPipelineLayout layout;
-    uint32_t set;
     VkDescriptorSet shadow;
+    VkDevice device;
+    uint64_t epoch;
 };
 
 static pthread_mutex_t g_push_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -540,6 +571,9 @@ static struct push_layout_entry g_push_layouts[MAX_PUSH_LAYOUTS];
 static int g_push_layout_count;
 static struct push_shadow_entry g_push_shadows[MAX_PUSH_SHADOWS];
 static int g_push_shadow_count;
+static uint64_t g_push_epoch = 1;
+static bool g_push_overflow_logged;
+static bool g_push_alloc_fail_logged;
 
 static void register_device_push_emulation(VkDevice device) {
     pthread_mutex_lock(&g_push_lock);
@@ -576,21 +610,23 @@ static VkDescriptorPool push_pool_for_device_locked(VkDevice device) {
     if (real.create_descriptor_pool == NULL) return VK_NULL_HANDLE;
 
     VkDescriptorPoolSize sizes[] = {
-            {VK_DESCRIPTOR_TYPE_SAMPLER, 4096},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8192},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096},
-            {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 4096},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2048},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2048},
-            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 2048},
+            {VK_DESCRIPTOR_TYPE_SAMPLER, 16384},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65536},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 32768},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16384},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 16384},
+            {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 16384},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 65536},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 65536},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 16384},
+            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 8192},
     };
     VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    ci.flags = 0;
-    ci.maxSets = 8192;
+    // 影子集合逐次 push 独立分配、按代际归还：FREE_DESCRIPTOR_SET_BIT 必须开启，
+    // 否则回收后空间不会回到池中，长时间运行必然耗尽
+    ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    ci.maxSets = 65536;
     ci.poolSizeCount = (uint32_t) (sizeof(sizes) / sizeof(sizes[0]));
     ci.pPoolSizes = sizes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -600,6 +636,24 @@ static VkDescriptorPool push_pool_for_device_locked(VkDevice device) {
     }
     g_push_pools[idx] = pool;
     return pool;
+}
+
+// 释放 epoch <= keep_epoch 的影子集合，把空间还回池（调用方持 g_push_lock）
+static void push_shadow_reclaim_locked(uint64_t keep_epoch) {
+    if (real.free_descriptor_sets == NULL) return;
+    int i = 0;
+    while (i < g_push_shadow_count) {
+        if (g_push_shadows[i].epoch <= keep_epoch) {
+            VkDescriptorPool pool = push_pool_for_device_locked(g_push_shadows[i].device);
+            if (pool != VK_NULL_HANDLE) {
+                real.free_descriptor_sets(g_push_shadows[i].device, pool, 1, &g_push_shadows[i].shadow);
+            }
+            g_push_shadow_count--;
+            if (i != g_push_shadow_count) g_push_shadows[i] = g_push_shadows[g_push_shadow_count];
+        } else {
+            i++;
+        }
+    }
 }
 
 static VkResult shim_create_device(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo,
@@ -831,6 +885,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
             return (PFN_vkVoidFunction) &shim_destroy_pipeline_layout;
         } else if (strcmp(pName, "vkCmdPushDescriptorSetKHR") == 0) {
             return (PFN_vkVoidFunction) &shim_cmd_push_descriptor_set;
+        } else if (strcmp(pName, "vkQueueSubmit") == 0) {
+            return (PFN_vkVoidFunction) &shim_queue_submit;
+        } else if (strcmp(pName, "vkQueueSubmit2") == 0) {
+            return (PFN_vkVoidFunction) &shim_queue_submit2;
+        } else if (strcmp(pName, "vkQueueSubmit2KHR") == 0) {
+            return (PFN_vkVoidFunction) &shim_queue_submit2_khr;
         }
     }
     return real_get_instance_proc_addr(instance, pName);
@@ -855,6 +915,15 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, co
     }
     if (strcmp(pName, "vkCmdPushDescriptorSetKHR") == 0) {
         return (PFN_vkVoidFunction) &shim_cmd_push_descriptor_set;
+    }
+    if (strcmp(pName, "vkQueueSubmit") == 0) {
+        return (PFN_vkVoidFunction) &shim_queue_submit;
+    }
+    if (strcmp(pName, "vkQueueSubmit2") == 0) {
+        return (PFN_vkVoidFunction) &shim_queue_submit2;
+    }
+    if (strcmp(pName, "vkQueueSubmit2KHR") == 0) {
+        return (PFN_vkVoidFunction) &shim_queue_submit2_khr;
     }
     return real_get_device_proc_addr(device, pName);
 }
@@ -1066,7 +1135,7 @@ static VkResult shim_create_pipeline_layout(VkDevice device, const VkPipelineLay
 
 // vkDestroyPipelineLayout：回收布局登记，避免长生命周期应用把表填满
 // （MC 26.2+ 的 renderpearl 管线会反复创建/销毁 pipeline layout）。
-// 用末尾元素填补空洞，保持数组紧凑；同时清理该布局下的影子集合登记。
+// 用末尾元素填补空洞，保持数组紧凑。影子集合已改为按代际回收，此处无需处理。
 static void shim_destroy_pipeline_layout(VkDevice device, VkPipelineLayout pipelineLayout,
                                          const VkAllocationCallbacks* pAllocator) {
     ensure_instance_procs(device);
@@ -1079,15 +1148,6 @@ static void shim_destroy_pipeline_layout(VkDevice device, VkPipelineLayout pipel
                     g_push_layouts[i] = g_push_layouts[g_push_layout_count];
                 }
                 break;
-            }
-        }
-        for (int i = 0; i < g_push_shadow_count; i++) {
-            if (g_push_shadows[i].layout == pipelineLayout) {
-                g_push_shadow_count--;
-                if (i != g_push_shadow_count) {
-                    g_push_shadows[i] = g_push_shadows[g_push_shadow_count];
-                }
-                i--;  // 补位元素未检查，需重新检查当前下标
             }
         }
         pthread_mutex_unlock(&g_push_lock);
@@ -1127,34 +1187,38 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
     }
 
     pthread_mutex_lock(&g_push_lock);
-    VkDescriptorSet shadow = VK_NULL_HANDLE;
-    for (int i = 0; i < g_push_shadow_count; i++) {
-        if (g_push_shadows[i].layout == layout && g_push_shadows[i].set == set) {
-            shadow = g_push_shadows[i].shadow;
-            break;
+    if (g_push_shadow_count >= MAX_PUSH_SHADOWS) {
+        // 表满：先回收上一代之前的，仍不足则回收所有非当前代际的旧集合
+        push_shadow_reclaim_locked(g_push_epoch > 1 ? g_push_epoch - 1 : 1);
+        if (g_push_shadow_count >= MAX_PUSH_SHADOWS) push_shadow_reclaim_locked(g_push_epoch);
+        if (g_push_shadow_count >= MAX_PUSH_SHADOWS && !g_push_overflow_logged) {
+            FCL_LOG("vkshim: push shadow table overflow (%d), forcing reclaim", MAX_PUSH_SHADOWS);
+            g_push_overflow_logged = true;
         }
     }
-    if (shadow == VK_NULL_HANDLE) {
-        VkDescriptorPool pool = push_pool_for_device_locked(device);
-        if (pool != VK_NULL_HANDLE && real.allocate_descriptor_sets != NULL) {
-            VkDescriptorSetAllocateInfo alloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            alloc.descriptorPool = pool;
-            alloc.descriptorSetCount = 1;
-            alloc.pSetLayouts = &setLayout;
-            if (real.allocate_descriptor_sets(device, &alloc, &shadow) != VK_SUCCESS) {
-                FCL_LOG("vkshim: shadow set alloc failed (layout=%p set=%u)", (void*) layout, set);
-                shadow = VK_NULL_HANDLE;
+    // 每次 push 独占一个集合：驱动在执行命令缓冲时才读描述符，
+    // 复用同一集合会让后续 push 覆盖先前内容，导致同一帧所有 draw 读到同一份数据
+    VkDescriptorSet shadow = VK_NULL_HANDLE;
+    VkDescriptorPool pool = push_pool_for_device_locked(device);
+    if (pool != VK_NULL_HANDLE && real.allocate_descriptor_sets != NULL) {
+        VkDescriptorSetAllocateInfo alloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        alloc.descriptorPool = pool;
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &setLayout;
+        if (real.allocate_descriptor_sets(device, &alloc, &shadow) != VK_SUCCESS) {
+            shadow = VK_NULL_HANDLE;
+            if (!g_push_alloc_fail_logged) {
+                FCL_LOG("vkshim: shadow set alloc failed (pool exhausted, layout=%p set=%u)",
+                        (void*) layout, set);
+                g_push_alloc_fail_logged = true;
             }
         }
-        if (shadow != VK_NULL_HANDLE && g_push_shadow_count < MAX_PUSH_SHADOWS) {
-            g_push_shadows[g_push_shadow_count].layout = layout;
-            g_push_shadows[g_push_shadow_count].set = set;
-            g_push_shadows[g_push_shadow_count].shadow = shadow;
-            g_push_shadow_count++;
-        } else if (shadow != VK_NULL_HANDLE) {
-            FCL_LOG("vkshim: push shadow table full (%d), descriptor not tracked (layout=%p set=%u)",
-                    MAX_PUSH_SHADOWS, (void*) layout, set);
-        }
+    }
+    if (shadow != VK_NULL_HANDLE && g_push_shadow_count < MAX_PUSH_SHADOWS) {
+        struct push_shadow_entry* entry = &g_push_shadows[g_push_shadow_count++];
+        entry->shadow = shadow;
+        entry->device = device;
+        entry->epoch = g_push_epoch;
     }
 
     if (shadow != VK_NULL_HANDLE && real.update_descriptor_sets != NULL &&
@@ -1168,8 +1232,43 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
             real.cmd_bind_descriptor_sets(commandBuffer, pipelineBindPoint, layout, set, 1, &shadow, 0, NULL);
         }
     } else if (shadow == VK_NULL_HANDLE) {
-        FCL_LOG("vkshim: push emulation degraded, descriptor may be stale (layout=%p set=%u)",
-                (void*) layout, set);
+        FCL_LOG("vkshim: push emulation degraded (layout=%p set=%u)", (void*) layout, set);
     }
     pthread_mutex_unlock(&g_push_lock);
+}
+
+// 推进影子集合代际并回收超出保留窗口的旧集合。
+// 集合在被提交中的命令缓冲引用期间不可释放，故按提交次数保留若干代作为安全窗口
+static void push_advance_epoch(void) {
+    pthread_mutex_lock(&g_push_lock);
+    g_push_epoch++;
+    uint64_t stale = (g_push_epoch > PUSH_SHADOW_EPOCH_KEEP + 1)
+                     ? g_push_epoch - PUSH_SHADOW_EPOCH_KEEP - 1
+                     : 0;
+    if (stale > 0) push_shadow_reclaim_locked(stale);
+    pthread_mutex_unlock(&g_push_lock);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit(VkQueue queue, uint32_t submitCount,
+                                                 const VkSubmitInfo* pSubmits, VkFence fence) {
+    if (real.queue_submit == NULL) return VK_ERROR_INITIALIZATION_FAILED;
+    push_advance_epoch();
+    return real.queue_submit(queue, submitCount, pSubmits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit2(VkQueue queue, uint32_t submitCount,
+                                                  const void* pSubmits, VkFence fence) {
+    if (real.queue_submit2 == NULL) return VK_ERROR_INITIALIZATION_FAILED;
+    push_advance_epoch();
+    return real.queue_submit2(queue, submitCount, pSubmits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit2_khr(VkQueue queue, uint32_t submitCount,
+                                                      const void* pSubmits, VkFence fence) {
+    if (real.queue_submit2_khr == NULL) {
+        // 驱动只提供核心名时回落，避免直通失败
+        return shim_queue_submit2(queue, submitCount, pSubmits, fence);
+    }
+    push_advance_epoch();
+    return real.queue_submit2_khr(queue, submitCount, pSubmits, fence);
 }
