@@ -132,6 +132,13 @@ static struct {
     PFN_vkshim_queue_submit2 queue_submit2;
     PFN_vkshim_queue_submit2 queue_submit2_khr;
     PFN_vkFreeDescriptorSets free_descriptor_sets;
+    // 影子集合回收改为 GPU 完成信号驱动：提交次数与实际完成之间没有对应关系，
+    // 按计数回收会在 GPU 落后时释放仍在被读取的集合（use-after-free）
+    PFN_vkCreateFence create_fence;
+    PFN_vkDestroyFence destroy_fence;
+    PFN_vkGetFenceStatus get_fence_status;
+    PFN_vkResetFences reset_fences;
+    PFN_vkGetDeviceQueue get_device_queue;
 } real;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -170,6 +177,8 @@ static void shim_destroy_pipeline_layout(VkDevice device, VkPipelineLayout pipel
 static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
                                          VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
                                          const VkWriteDescriptorSet* pDescriptorWrites);
+static void shim_get_device_queue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex,
+                                  VkQueue* pQueue);
 VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit(VkQueue queue, uint32_t submitCount,
                                                  const VkSubmitInfo* pSubmits, VkFence fence);
 VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit2(VkQueue queue, uint32_t submitCount,
@@ -229,6 +238,18 @@ static struct driver_mode compute_driver_mode(VkPhysicalDevice physicalDevice) {
     free(list);
 
     mode.push_desc_emulated = !hasPush;
+    // 运行时开关：VKSHIM_PUSH_EMU=0 完全关闭 push descriptor 模拟。
+    // 关闭后不谎报 VK_KHR_push_descriptor，应用会走自己的 fallback 路径
+    // （MC 的 renderpearl 后端自带普通描述符集路径）。
+    // 用于 A/B 对照，以及模拟逻辑出问题时的紧急兜底。
+    // 默认开启（保持既有行为），仅在显式设为 "0" 时关闭。
+    if (mode.push_desc_emulated) {
+        const char* pushEmuEnv = getenv("VKSHIM_PUSH_EMU");
+        if (pushEmuEnv != NULL && pushEmuEnv[0] == '0' && pushEmuEnv[1] == '\0') {
+            mode.push_desc_emulated = false;
+            FCL_LOG("vkshim: push descriptor emulation disabled by VKSHIM_PUSH_EMU=0");
+        }
+    }
     if (hasExt) return mode;
     // 仅在驱动声明 KHR 扩展时合成；两者皆无时走下方谎报分支
     if (hasKHR) {
@@ -360,6 +381,18 @@ static void ensure_instance_procs(const void* dispatchable) {
                 (VkInstance) dispatchable, "vkQueueSubmit2KHR");
         real.free_descriptor_sets = (PFN_vkFreeDescriptorSets) real_get_instance_proc_addr(
                 (VkInstance) dispatchable, "vkFreeDescriptorSets");
+        // 影子集合按 fence 完成信号回收，需要这四个入口
+        real.create_fence = (PFN_vkCreateFence) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkCreateFence");
+        real.destroy_fence = (PFN_vkDestroyFence) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkDestroyFence");
+        real.get_fence_status = (PFN_vkGetFenceStatus) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkGetFenceStatus");
+        real.reset_fences = (PFN_vkResetFences) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkResetFences");
+        // queue → device 映射：vkQueueSubmit 只有 queue 句柄，建 fence 需要 device
+        real.get_device_queue = (PFN_vkGetDeviceQueue) real_get_instance_proc_addr(
+                (VkInstance) dispatchable, "vkGetDeviceQueue");
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -551,6 +584,15 @@ static bool device_fns_emulated(VkDevice device) {
 // 取 4 代为安全余量。实测 16 代在 16 区块视距下约需 64000 个集合，
 // 正好顶到池上限，故必须收紧
 #define PUSH_SHADOW_EPOCH_KEEP 4
+// fence 代际环大小。每次拦截提交分配一个 fence，GPU signal 后才允许释放该代集合。
+// 环要能容纳「已经提交但还没完成」的全部代际；GPU 严重落后时（实测有 40 ticks 延迟）
+// 这个数量会远超 PUSH_SHADOW_EPOCH_KEEP，故独立设定，不与保留窗口耦合。
+// 32 代在 60fps 下约覆盖 0.5 秒积压，足够吸收卡顿；超出时退回设备空闲兜底。
+#define PUSH_FENCE_RING 32
+// 完全拿不到 fence 信号时的兜底计数窗口。
+// 旧值 4 太小（GPU 落后时不足以保护），这里放大到 64，
+// 按 60fps 约覆盖 1 秒。仅作为最后手段，正常路径走 fence。
+#define PUSH_SHADOW_EPOCH_KEEP_FALLBACK 64
 
 // 推送描述符的影子集合：应用 push 后立即以常规描述符更新+绑定等价替换，
 // 管线侧的 push 标志已在创建时剥除，驱动按普通描述符集读取
@@ -578,10 +620,87 @@ static int g_push_layout_count;
 static struct push_shadow_entry g_push_shadows[MAX_PUSH_SHADOWS];
 static int g_push_shadow_count;
 static uint64_t g_push_epoch = 1;
+// fence 环：每项记录「该代际是否已被 GPU 执行完成」。
+// 用 uint64 的 epoch 标记而非直接存 fence，避免每帧创建/销毁 fence 的开销
+struct push_fence_slot {
+    VkFence fence;          // 复用池中的 fence；VK_NULL_HANDLE 表示未创建
+    VkDevice device;
+    uint64_t epoch;         // 本 slot 当前跟踪的代际；0 表示空闲
+    bool pending;           // true = 已提交、未确认完成
+    bool owned;             // true = 本 shim 创建的 fence（完成态需 reset 复用）；
+                            // false = 应用传入的 fence（只轮询，绝不改动）
+};
+static struct push_fence_slot g_push_fences[PUSH_FENCE_RING];
+static int g_push_fence_next;
+static bool g_push_fence_disabled;    // fence 不可用（指针缺失或创建失败）时退回旧的计数回收
+static bool g_push_fence_logged;
+static uint64_t g_push_gpu_done_epoch;   // 已确认完成的最高代际
+
+// queue → device 关联表。
+// vkQueueSubmit 只拿到 VkQueue，但创建 fence 需要 VkDevice。
+// VkQueue 是不可解引用的句柄，无法从它推出 device，
+// 因此在 shim_create_device 之后的 vkGetDeviceQueue 调用处登记映射。
+// 同一 device 通常只有 1~2 个队列（图形 + 传输），8 个槽足够。
+#define MAX_PUSH_QUEUES 8
+struct push_queue_entry {
+    VkQueue queue;
+    VkDevice device;
+};
+static struct push_queue_entry g_push_queues[MAX_PUSH_QUEUES];
+static int g_push_queue_count;
+
+static void push_register_queue_locked(VkQueue queue, VkDevice device) {
+    if (queue == VK_NULL_HANDLE || device == VK_NULL_HANDLE) return;
+    for (int i = 0; i < g_push_queue_count; i++) {
+        if (g_push_queues[i].queue == queue) {
+            g_push_queues[i].device = device;
+            return;
+        }
+    }
+    if (g_push_queue_count < MAX_PUSH_QUEUES) {
+        g_push_queues[g_push_queue_count].queue = queue;
+        g_push_queues[g_push_queue_count].device = device;
+        g_push_queue_count++;
+    }
+}
+
+// 查 queue 对应的 device；未登记返回 VK_NULL_HANDLE（调用方走兜底路径）
+static VkDevice push_device_for_queue(VkQueue queue) {
+    if (queue == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_push_lock);
+    VkDevice device = VK_NULL_HANDLE;
+    for (int i = 0; i < g_push_queue_count; i++) {
+        if (g_push_queues[i].queue == queue) {
+            device = g_push_queues[i].device;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_push_lock);
+    return device;
+}
 static bool g_push_overflow_logged;
 static bool g_push_alloc_fail_logged;
 static bool g_push_submit_seen_logged;
 static bool g_push_submit_hook_logged;
+// 详细打桩：VKSHIM_TRACE_PUSH=1 时打印每次 push 与回收的完整细节。
+// 用于定位具体是哪一次推送到崩溃、回收节奏是否异常。
+// 默认关闭，避免高频日志本身拖慢渲染（实测 19200 次提交 × 每次多行会显著影响性能）。
+static bool g_push_trace;
+static bool g_push_trace_init;
+
+// 惰性读取 VKSHIM_TRACE_PUSH。放在首次使用时读，避免构造函数阶段
+// 与 getenv 的线程安全边界纠缠
+static bool push_trace_enabled(void) {
+    if (!g_push_trace_init) {
+        const char* v = getenv("VKSHIM_TRACE_PUSH");
+        g_push_trace = (v != NULL && v[0] == '1');
+        if (g_push_trace) {
+            FCL_LOG("vkshim: detailed push tracing enabled (VKSHIM_TRACE_PUSH=1)");
+        }
+        g_push_trace_init = true;
+    }
+    return g_push_trace;
+}
 
 static void register_device_push_emulation(VkDevice device) {
     pthread_mutex_lock(&g_push_lock);
@@ -662,6 +781,108 @@ static void push_shadow_reclaim_locked(uint64_t keep_epoch) {
             i++;
         }
     }
+}
+
+// ---------- fence 驱动的安全回收 ----------
+// 轮询所有 pending 的 fence，把已完成的代际记为「GPU 已完成」。
+// 返回已确认完成的最大代际。调用方持 g_push_lock。
+//
+// 设计要点：这里只做轮询不做等待。vkGetFenceStatus 立即返回，
+// 已完成则收集进度，未完成就跳过——不能阻塞渲染线程。
+static uint64_t push_poll_fences_locked(void) {
+    if (real.get_fence_status == NULL) return g_push_gpu_done_epoch;
+    // 安全边界按「最小未完成代际」计算，而不是「最大已完成代际」。
+    // 原因：多个 queue 并发提交时 fence 可能乱序 signal，
+    // 若取最大已完成值，会出现「epoch 10 已完成、epoch 5 仍在跑」
+    // 却把 epoch 5 的集合一并释放的情况——又是 use-after-free。
+    // 正确做法：只要有一个代际没完成，它之后（含它自己）一律不释放。
+    uint64_t lowest_pending = 0;   // 0 表示没有 pending
+    int pending_count = 0;
+    for (int i = 0; i < PUSH_FENCE_RING; i++) {
+        struct push_fence_slot* slot = &g_push_fences[i];
+        if (!slot->pending || slot->fence == VK_NULL_HANDLE) continue;
+        VkResult st = real.get_fence_status(slot->device, slot->fence);
+        if (st == VK_SUCCESS) {
+            // 完成：slot 转为空闲
+            slot->pending = false;
+            slot->epoch = 0;
+            // 只复位自建 fence：应用 fence 归应用所有，本 shim 不得 reset，
+            // 否则会破坏应用自己的 fence 状态机
+            if (slot->owned && real.reset_fences != NULL) {
+                real.reset_fences(slot->device, 1, &slot->fence);
+            }
+            if (!slot->owned) {
+                // 应用 fence 下次可能被应用自己销毁/复用，清空引用
+                slot->fence = VK_NULL_HANDLE;
+            }
+        } else if (st != VK_NOT_READY) {
+            // VK_ERROR_DEVICE_LOST 等情况：按已完成处理，
+            // 否则该 slot 永久占住，环会耗尽
+            slot->pending = false;
+            slot->epoch = 0;
+        } else {
+            // 仍未完成：更新最小边界
+            pending_count++;
+            if (lowest_pending == 0 || slot->epoch < lowest_pending) {
+                lowest_pending = slot->epoch;
+            }
+        }
+    }
+    // 完成后才能推进的安全水位
+    uint64_t done;
+    if (pending_count == 0) {
+        // 环内没有任何在飞提交：所有已发出的提交都已完成，
+        // 可以安全回收到当前代际
+        done = g_push_epoch;
+    } else if (lowest_pending <= 1) {
+        done = 0;
+    } else {
+        done = lowest_pending - 1;
+    }
+    // 水位只增不减，避免因 fencing 乱序造成回退
+    if (done > g_push_gpu_done_epoch) g_push_gpu_done_epoch = done;
+    return g_push_gpu_done_epoch;
+}
+
+// 按「GPU 已完成」这个真实进度回收影子集合。
+// 与旧的 push_shadow_reclaim_locked(计数窗口) 的区别：
+//   旧：释放 epoch <= now - 4，假定 4 次提交后 GPU 一定读完了
+//   新：释放 epoch <= gpu_done_epoch，只有 fence 明确 signal 过才释放
+// 这样 GPU 落后多少帧都安全。调用方持 g_push_lock。
+static void push_reclaim_completed_locked(void) {
+    uint64_t done = push_poll_fences_locked();
+    if (done <= 1) return;
+    int before = g_push_shadow_count;
+    push_shadow_reclaim_locked(done);
+    if (push_trace_enabled()) {
+        // 回收节奏：本次释放多少、还剩多少、GPU 到哪一代
+        FCL_LOG("vkshim: TRACE reclaim gpu_done=%llu freed=%d remaining=%d",
+                (unsigned long long) done, before - g_push_shadow_count, g_push_shadow_count);
+    }
+}
+
+// 取一个空闲 fence slot；环满时全部 pending 则返回 NULL（调用方走兜底）。
+// 调用方持 g_push_lock。
+static struct push_fence_slot* push_fence_slot_locked(VkDevice device) {
+    if (g_push_fence_disabled) return NULL;
+    if (real.create_fence == NULL || real.get_fence_status == NULL) {
+        g_push_fence_disabled = true;
+        if (!g_push_fence_logged) {
+            FCL_LOG("vkshim: fence procs missing, fallback to count-window reclaim");
+            g_push_fence_logged = true;
+        }
+        return NULL;
+    }
+    // 找空闲 slot；从 next 开始轮转，避免总是挑到同一格
+    for (int n = 0; n < PUSH_FENCE_RING; n++) {
+        int idx = (g_push_fence_next + n) % PUSH_FENCE_RING;
+        struct push_fence_slot* slot = &g_push_fences[idx];
+        if (slot->pending) continue;
+        slot->device = device;
+        g_push_fence_next = (idx + 1) % PUSH_FENCE_RING;
+        return slot;
+    }
+    return NULL;   // 环内全部 pending
 }
 
 // 影子集合分配：失败时按阶梯回收并重试。
@@ -945,6 +1166,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
             return (PFN_vkVoidFunction) &shim_queue_submit2;
         } else if (strcmp(pName, "vkQueueSubmit2KHR") == 0) {
             return (PFN_vkVoidFunction) &shim_queue_submit2_khr;
+        } else if (strcmp(pName, "vkGetDeviceQueue") == 0) {
+            return (PFN_vkVoidFunction) &shim_get_device_queue;
         }
     }
     return real_get_instance_proc_addr(instance, pName);
@@ -978,6 +1201,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, co
     }
     if (strcmp(pName, "vkQueueSubmit2KHR") == 0) {
         return (PFN_vkVoidFunction) &shim_queue_submit2_khr;
+    }
+    // vkGetDeviceQueue 是 device 级命令，多数应用经 gdpa 取；不在此处拦截会拿不到映射，
+    // 导致 fence 环永远用不上、退回计数窗口
+    if (strcmp(pName, "vkGetDeviceQueue") == 0) {
+        return (PFN_vkVoidFunction) &shim_get_device_queue;
     }
     return real_get_device_proc_addr(device, pName);
 }
@@ -1264,6 +1492,12 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
         entry->device = device;
         entry->epoch = g_push_epoch;
     }
+    if (push_trace_enabled()) {
+        // 每次 push 的完整现场：布局、集合槽位、写入数、代际、当前活跃数
+        FCL_LOG("vkshim: TRACE push layout=%p set=%u writes=%u shadow=%p epoch=%llu live=%d",
+                (void*) layout, set, descriptorWriteCount, (void*) shadow,
+                (unsigned long long) g_push_epoch, g_push_shadow_count);
+    }
 
     if (shadow != VK_NULL_HANDLE && real.update_descriptor_sets != NULL &&
         real.cmd_bind_descriptor_sets != NULL && descriptorWriteCount > 0 && pDescriptorWrites != NULL) {
@@ -1281,39 +1515,152 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
     pthread_mutex_unlock(&g_push_lock);
 }
 
-// 推进影子集合代际并回收超出保留窗口的旧集合。
-// 集合在被提交中的命令缓冲引用期间不可释放，故按提交次数保留若干代作为安全窗口
-static void push_advance_epoch(void) {
+// vkGetDeviceQueue：登记 queue → device 映射后直通。
+// 这是 fence 驱动回收能工作的前提——vkQueueSubmit 只给 queue 句柄。
+static void shim_get_device_queue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex,
+                                  VkQueue* pQueue) {
+    ensure_instance_procs(device);
+    if (real.get_device_queue == NULL) {
+        if (pQueue != NULL) *pQueue = VK_NULL_HANDLE;
+        return;
+    }
+    real.get_device_queue(device, queueFamilyIndex, queueIndex, pQueue);
+    if (pQueue != NULL && *pQueue != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&g_push_lock);
+        push_register_queue_locked(*pQueue, device);
+        pthread_mutex_unlock(&g_push_lock);
+    }
+}
+
+// 推进影子集合代际，并返回本次提交应使用的 fence。
+//
+// 历史问题（本次修复的核心）：
+// 旧实现在推进代际时按「提交次数」窗口回收（now - 4），
+// 隐含假设"提交 4 次后 GPU 一定已执行完最早那代"。
+// 但提交次数与 GPU 完成进度之间没有必然关系：GPU 落后时（实测有
+// "Running 2020ms or 6~40 ticks behind"），4 次提交可能对应同一个仍在
+// 执行的命令缓冲。此时 vkFreeDescriptorSets 会把 GPU 还在读取的集合
+// 归还池中，下一次 allocate 复用同一块内存 → 描述符内容被覆盖 →
+// 同步失效 → vkQueueSubmit 等信号量 5 秒超时（实测崩溃点）。
+//
+// 现在的做法：回收只依据 fence 的完成信号；拿不到 fence 时才退回
+// 一个远大于旧值的保守计数窗口。
+//
+// 返回值语义：
+//   - 应用传了 fence：原样返回该 fence（Vulkan 只允许一个 fence，
+//     不能覆盖，否则应用永远等不到 signal）。该 fence 归应用所有，
+//     本 shim 只轮询不 reset。
+//   - 应用没传 fence：返回本 shim 自建的 fence，调用方必须把它传给
+//     real.queue_submit，否则它永远不会 signal，回收会停摆。
+//     这种情况等价于给每次提交附一个 fence，代价可忽略。
+//   - fence 不可用（proc 缺失/创建失败）：返回 VK_NULL_HANDLE，
+//     回收退回计数窗口。
+static VkFence push_advance_epoch(VkDevice device, VkFence appFence) {
     pthread_mutex_lock(&g_push_lock);
     g_push_epoch++;
-    uint64_t stale = (g_push_epoch > PUSH_SHADOW_EPOCH_KEEP + 1)
-                     ? g_push_epoch - PUSH_SHADOW_EPOCH_KEEP - 1
-                     : 0;
-    if (stale > 0) push_shadow_reclaim_locked(stale);
-    // 每 256 次提交打印一次水位，用于按实测校准池容量与保留窗口
+
+    VkFence useFence = VK_NULL_HANDLE;
+    bool usedFence = false;
+    if (device != VK_NULL_HANDLE) {
+        struct push_fence_slot* slot = push_fence_slot_locked(device);
+        if (slot != NULL) {
+            if (appFence != VK_NULL_HANDLE) {
+                // 复用应用 fence：只轮询，绝不 reset/销毁（归应用所有）。
+                // 应用若对同一 fence 连续提交多次，fence 会在全部完成后才
+                // signal，我们把多个代际一起标记完成仍然安全（保守方向）。
+                slot->fence = appFence;
+                slot->owned = false;
+                useFence = appFence;
+            } else {
+                // 自建 fence：必须由调用方传给 vkQueueSubmit 才会 signal。
+                // owned=true 表示完成态后由本 shim reset，供环内复用
+                if (slot->fence == VK_NULL_HANDLE) {
+                    VkFenceCreateInfo ci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
+                    if (real.create_fence == NULL ||
+                        real.create_fence(device, &ci, NULL, &slot->fence) != VK_SUCCESS) {
+                        slot->fence = VK_NULL_HANDLE;
+                    }
+                }
+                if (slot->fence != VK_NULL_HANDLE) {
+                    slot->owned = true;
+                    useFence = slot->fence;
+                }
+            }
+            if (slot->fence != VK_NULL_HANDLE) {
+                slot->epoch = g_push_epoch;
+                slot->pending = true;
+                usedFence = true;
+            }
+        }
+    }
+
+    if (usedFence) {
+        // 正常路径：只回收 fence 已明确 signal 的代际
+        push_reclaim_completed_locked();
+    } else if (device != VK_NULL_HANDLE && !g_push_fence_disabled) {
+        // fence 环满（32 个提交全部在飞）。这说明 GPU 严重积压，
+        // 此时用计数窗口非常危险——那些代际的集合可能真的还在被读。
+        // 因此这里不回收，宁可让 live 涨上去（池上限 131072，
+        // 实测峰值 795，即使完全不回收也能撑很久）。
+        // 只在 live 逼近池上限时才用设备空闲作为最后手段。
+        if (g_push_shadow_count > (MAX_PUSH_SHADOWS * 9 / 10)) {
+            if (real.device_wait_idle != NULL) {
+                // 必须解锁后等待，否则会与渲染线程的其它 vkshim 入口死锁
+                pthread_mutex_unlock(&g_push_lock);
+                real.device_wait_idle(device);
+                pthread_mutex_lock(&g_push_lock);
+                // 等 GPU 空闲后所有 fence 必然已完成，重新轮询
+                push_poll_fences_locked();
+                push_shadow_reclaim_locked(g_push_gpu_done_epoch);
+                if (!g_push_overflow_logged) {
+                    FCL_LOG("vkshim: fence ring saturated, forced device idle reclaim "
+                            "(epoch=%llu live=%d)",
+                            (unsigned long long) g_push_epoch, g_push_shadow_count);
+                    g_push_overflow_logged = true;
+                }
+            }
+        }
+    } else {
+        // 真正的兜底：拿不到任何 fence 信号（proc 缺失 / 创建失败 / queue 未登记）。
+        // 窗口取 64（旧值为 4），按 60fps 约覆盖 1 秒
+        uint64_t stale = (g_push_epoch > PUSH_SHADOW_EPOCH_KEEP_FALLBACK + 1)
+                         ? g_push_epoch - PUSH_SHADOW_EPOCH_KEEP_FALLBACK - 1
+                         : 0;
+        if (stale > 0) push_shadow_reclaim_locked(stale);
+        if (!g_push_fence_logged) {
+            FCL_LOG("vkshim: no fence signal available, using count window %d",
+                    PUSH_SHADOW_EPOCH_KEEP_FALLBACK);
+            g_push_fence_logged = true;
+        }
+    }
+
+    // 每 256 次提交打印一次水位，便于按实测校准容量
     if (g_push_epoch % 256 == 0) {
-        FCL_LOG("vkshim: push watermark epoch=%llu live=%d",
-                (unsigned long long) g_push_epoch, g_push_shadow_count);
+        FCL_LOG("vkshim: push watermark epoch=%llu live=%d gpu_done=%llu",
+                (unsigned long long) g_push_epoch, g_push_shadow_count,
+                (unsigned long long) g_push_gpu_done_epoch);
     }
     pthread_mutex_unlock(&g_push_lock);
+    return useFence;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit(VkQueue queue, uint32_t submitCount,
                                                  const VkSubmitInfo* pSubmits, VkFence fence) {
     if (real.queue_submit == NULL) return VK_ERROR_INITIALIZATION_FAILED;
     if (!g_push_submit_hook_logged) {
-        FCL_LOG("vkshim: vkQueueSubmit intercepted, epoch advancing");
+        FCL_LOG("vkshim: vkQueueSubmit intercepted, fence-driven reclaim active");
         g_push_submit_hook_logged = true;
     }
-    push_advance_epoch();
-    return real.queue_submit(queue, submitCount, pSubmits, fence);
+    // queue → device 映射在建 fence 时需要；未登记时返回 NULL 走兜底
+    VkFence useFence = push_advance_epoch(push_device_for_queue(queue), fence);
+    return real.queue_submit(queue, submitCount, pSubmits, useFence);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit2(VkQueue queue, uint32_t submitCount,
                                                   const void* pSubmits, VkFence fence) {
     if (real.queue_submit2 == NULL) return VK_ERROR_INITIALIZATION_FAILED;
-    push_advance_epoch();
-    return real.queue_submit2(queue, submitCount, pSubmits, fence);
+    VkFence useFence = push_advance_epoch(push_device_for_queue(queue), fence);
+    return real.queue_submit2(queue, submitCount, pSubmits, useFence);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit2_khr(VkQueue queue, uint32_t submitCount,
@@ -1322,6 +1669,6 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_queue_submit2_khr(VkQueue queue, uint32_t su
         // 驱动只提供核心名时回落，避免直通失败
         return shim_queue_submit2(queue, submitCount, pSubmits, fence);
     }
-    push_advance_epoch();
-    return real.queue_submit2_khr(queue, submitCount, pSubmits, fence);
+    VkFence useFence = push_advance_epoch(push_device_for_queue(queue), fence);
+    return real.queue_submit2_khr(queue, submitCount, pSubmits, useFence);
 }
