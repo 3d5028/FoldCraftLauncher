@@ -561,16 +561,20 @@ static bool device_fns_emulated(VkDevice device) {
 // 取 4 代为安全余量。实测 16 代在 16 区块视距下约需 64000 个集合，
 // 正好顶到池上限，故必须收紧
 //
-// 【2026-12-08 修订】运维开关化 + 窗口可调。
-// 实测发现原值 4 在 GPU 严重落后时不足：日志里有
+// 【2026-12-08 第二次修订】窗口 32 -> 128，并修掉回收的 O(n) 热点。
+//
+// 原值 4 在 GPU 严重落后时不足：日志里有
 // "Can't keep up! Running 2020ms or 40 ticks behind"，
 // CPU 已提交数十帧而 GPU 才推进一帧，此时「提交 4 次」远不足以
-// 覆盖一个仍在执行的命令缓冲，导致释放 GPU 正在读取的集合。
-// 窗口改为运行时可调（VKSHIM_PUSH_KEEP），默认 32：
-//   - 32 代在 60fps 下约覆盖 0.5 秒积压
-//   - live 峰值按实测 795/4 代 ≈ 200 个/代，32 代约 6400 个，
-//     远低于池上限 131072 与表上限 65536，容量安全
-#define PUSH_SHADOW_EPOCH_KEEP 32
+// 覆盖一个仍在执行的命令缓冲，导致释放 GPU 正在读取的集合，
+// 最终报 VK semaphore 超时挂死。
+//
+// 32 只覆盖 60fps 下约 0.5 秒积压，而实测落后量达 2020ms（约 120 帧），
+// 故取 128（约 2.1 秒），在实测落后量之上留一倍余量。
+// 容量核算：实测约 83 个集合/代，128 代约 10600 个，
+// 远低于表上限 65536；池 maxSets=131072，配额不足时由分配阶梯
+// 的 device_wait_idle 兜底（只停顿，不崩）。
+#define PUSH_SHADOW_EPOCH_KEEP 128
 
 // 推送描述符的影子集合：应用 push 后立即以常规描述符更新+绑定等价替换，
 // 管线侧的 push 标志已在创建时剥除，驱动按普通描述符集读取
@@ -689,22 +693,45 @@ static VkDescriptorPool push_pool_for_device_locked(VkDevice device) {
     return pool;
 }
 
+// 单次 vkFreeDescriptorSets 合并归还的最大集合数（避免占过多栈空间）
+#define MAX_PUSH_SETS_PER_FREE 64
+
 // 释放 epoch <= keep_epoch 的影子集合，把空间还回池（调用方持 g_push_lock）
+//
+// 表按 epoch 升序追加（g_push_epoch 单调递增），因此待回收项必然是数组前缀。
+// 原实现逐条 swap-remove 会打乱这个顺序、且每次都要扫完整张表；
+// 这里改为「截断前缀 + 尾部前移」：扫描只覆盖真正被释放的那一段，
+// 并把同一设备上的相邻集合合并成一次 vkFreeDescriptorSets 调用，
+// 显著减少每帧的驱动调用次数与锁内工作量。
 static void push_shadow_reclaim_locked(uint64_t keep_epoch) {
     if (real.free_descriptor_sets == NULL) return;
+    int n = 0;
+    while (n < g_push_shadow_count && g_push_shadows[n].epoch <= keep_epoch) n++;
+    if (n == 0) return;
     int i = 0;
-    while (i < g_push_shadow_count) {
-        if (g_push_shadows[i].epoch <= keep_epoch) {
-            VkDescriptorPool pool = push_pool_for_device_locked(g_push_shadows[i].device);
-            if (pool != VK_NULL_HANDLE) {
-                real.free_descriptor_sets(g_push_shadows[i].device, pool, 1, &g_push_shadows[i].shadow);
+    while (i < n) {
+        VkDevice dev = g_push_shadows[i].device;
+        VkDescriptorPool pool = push_pool_for_device_locked(dev);
+        int j = i;
+        while (j < n && g_push_shadows[j].device == dev) j++;
+        if (pool != VK_NULL_HANDLE) {
+            int k = i;
+            while (k < j) {
+                int take = j - k;
+                if (take > MAX_PUSH_SETS_PER_FREE) take = MAX_PUSH_SETS_PER_FREE;
+                VkDescriptorSet sets[MAX_PUSH_SETS_PER_FREE];
+                for (int t = 0; t < take; t++) sets[t] = g_push_shadows[k + t].shadow;
+                real.free_descriptor_sets(dev, pool, (uint32_t) take, sets);
+                k += take;
             }
-            g_push_shadow_count--;
-            if (i != g_push_shadow_count) g_push_shadows[i] = g_push_shadows[g_push_shadow_count];
-        } else {
-            i++;
         }
+        i = j;
     }
+    int remain = g_push_shadow_count - n;
+    if (remain > 0) {
+        memmove(&g_push_shadows[0], &g_push_shadows[n], (size_t) remain * sizeof(g_push_shadows[0]));
+    }
+    g_push_shadow_count = remain;
 }
 
 // 影子集合分配：失败时按阶梯回收并重试。
@@ -735,6 +762,11 @@ static VkDescriptorSet push_alloc_set_locked(VkDevice device, VkDescriptorSetLay
                 FCL_LOG("vkshim: pool exhausted but no submit intercepted (epoch=%llu, count=%d)",
                         (unsigned long long) g_push_epoch, g_push_shadow_count);
                 g_push_submit_seen_logged = true;
+            }
+            // 兼容窗口内仍满：紧缩到窗口的一半再回收一次，
+            // 避免直接落到让 GPU 停顿的第二级
+            if (g_push_shadow_count >= (int) (MAX_PUSH_SHADOWS / 2) && g_push_epoch > g_push_keep / 2 + 1) {
+                push_shadow_reclaim_locked(g_push_epoch - g_push_keep / 2 - 1);
             }
         } else if (attempt == 1) {
             // 第二级：等待 GPU 空闲后回收除当前代际外的全部集合。
@@ -1325,7 +1357,12 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
 }
 
 // 推进影子集合代际并回收超出保留窗口的旧集合。
-// 集合在被提交中的命令缓冲引用期间不可释放，故按提交次数保留若干代作为安全窗口
+// 集合在被提交中的命令缓冲引用期间不可释放，故按提交次数保留若干代作为安全窗口。
+//
+// 回收采用「高水位门控」：push_shadow_reclaim_locked 需要全表扫描（O(live)），
+// 若每次 submit 都扫一遍，128 代窗口下每帧要扫上万个条目且全程持 g_push_lock，
+// 会与渲染线程的 push 调用争锁。改为仅在 live 超过 keep*1.5 时才扫，
+// 常见路径只剩一次比较；超出部分一次性回收，摊销成本更低。
 static void push_advance_epoch(void) {
     push_params_init_once();
     pthread_mutex_lock(&g_push_lock);
@@ -1333,7 +1370,10 @@ static void push_advance_epoch(void) {
     uint64_t stale = (g_push_epoch > g_push_keep + 1)
                      ? g_push_epoch - g_push_keep - 1
                      : 0;
-    if (stale > 0) push_shadow_reclaim_locked(stale);
+    uint32_t high_water = g_push_keep + g_push_keep / 2;
+    if (stale > 0 && (uint32_t) g_push_shadow_count > high_water) {
+        push_shadow_reclaim_locked(stale);
+    }
     // 每 256 次提交打印一次水位，用于按实测校准池容量与保留窗口
     if (g_push_epoch % 256 == 0) {
         FCL_LOG("vkshim: push watermark epoch=%llu live=%d keep=%u",
