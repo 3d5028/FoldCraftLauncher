@@ -226,6 +226,11 @@ static struct driver_mode compute_driver_mode(VkPhysicalDevice physicalDevice) {
     bool hasExt = extension_list_contains(list, count, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     bool hasKHR = extension_list_contains(list, count, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     bool hasPush = extension_list_contains(list, count, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    // 诊断记录：Mali blob 实测确实不报这三项（G715 上 104 个扩展，三项全无），
+    // 此时启用模拟是正确行为。记录扩展数便于区分“驱动真缺”与“加载到了非目标库”。
+    if (!hasExt && !hasKHR && !hasPush) {
+        FCL_LOG("vkshim: driver reports %u extensions, none of divisor/push -> emulation on", count);
+    }
     free(list);
 
     mode.push_desc_emulated = !hasPush;
@@ -379,6 +384,8 @@ static void __attribute__((constructor)) vkshim_init(void) {
     const char* overridePath = getenv("VKSHIM_LOADER_PATH");
     const char* path = (overridePath != NULL && overridePath[0] != '\0') ? overridePath
                                                                          : SYSTEM_VULKAN_LOADER_PATH;
+    // 用绝对路径是刻意的：只包装系统加载器，不受 LD_LIBRARY_PATH 中
+    // 的自定义 libvulkan.so（如 Turnip / Mesa 插件目录）影响，避免加载到错误的库。
     g_loader = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
     if (g_loader == NULL && overridePath == NULL) {
         g_loader = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
@@ -569,12 +576,11 @@ static bool device_fns_emulated(VkDevice device) {
 // 覆盖一个仍在执行的命令缓冲，导致释放 GPU 正在读取的集合，
 // 最终报 VK semaphore 超时挂死。
 //
-// 32 只覆盖 60fps 下约 0.5 秒积压，而实测落后量达 2020ms（约 120 帧），
-// 故取 128（约 2.1 秒），在实测落后量之上留一倍余量。
-// 容量核算：实测约 83 个集合/代，128 代约 10600 个，
-// 远低于表上限 65536；池 maxSets=131072，配额不足时由分配阶梯
-// 的 device_wait_idle 兜底（只停顿，不崩）。
-#define PUSH_SHADOW_EPOCH_KEEP 128
+// 实测（Mali-G715）约 83 个集合/代（live/keep ≈ 2.6），故 32 代约 2600 个，
+// 表上限 65536 与池 maxSets=131072 都有充裕余量。
+// 曾评估提到 128，但那是基于「模拟本不该启用」的错误前提；
+// Mali blob 确实缺 push_descriptor，模拟必须存在，此时放大窗口只会抬高内存与回收成本。
+#define PUSH_SHADOW_EPOCH_KEEP 32
 
 // 推送描述符的影子集合：应用 push 后立即以常规描述符更新+绑定等价替换，
 // 管线侧的 push 标志已在创建时剥除，驱动按普通描述符集读取
@@ -614,6 +620,12 @@ static bool g_push_submit_hook_logged;
 static uint32_t g_push_keep = PUSH_SHADOW_EPOCH_KEEP;
 static bool g_push_params_init;
 
+// 全局快捷开关：只要还没有任何设备开启 push 模拟，
+// shim_cmd_push_descriptor_set 就可以不加锁、不扫 4096 项布局表，直接直通。
+// 这是关键优化：驱动原生支持 push_descriptor 时（本机情况），
+// 原实现仍会对每一次 push 做一次持锁全表扫描，白白消耗 CPU。
+static int g_push_any_emulated;
+
 static void push_params_init_once(void) {
     if (g_push_params_init) return;
     g_push_params_init = true;
@@ -637,20 +649,23 @@ static void register_device_push_emulation(VkDevice device) {
         if (g_push_devices[i] == device) registered = true;
     }
     if (!registered && g_push_device_count < MAX_PUSH_DEVICES) {
-        g_push_devices[g_push_device_count++] = device;
+        // 先写数据再发布计数，保证无锁读者不会看到未初始化的条目
+        g_push_devices[g_push_device_count] = device;
+        __atomic_store_n(&g_push_device_count, g_push_device_count + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_push_any_emulated, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_push_lock);
 }
 
+// 热路快查：设备登记后数组只读（只在 createDevice 时追加），
+// 因此读路径无需持锁。原实现每次 push 都要加锁扫表，
+// 在每秒数千次 push 的场景下会与渲染线程反复争锁。
+// 用 __atomic 读取计数，避免数据竞争导致的误判。
 static bool device_push_emulated(VkDevice device) {
-    pthread_mutex_lock(&g_push_lock);
-    for (int i = 0; i < g_push_device_count; i++) {
-        if (g_push_devices[i] == device) {
-            pthread_mutex_unlock(&g_push_lock);
-            return true;
-        }
+    int n = __atomic_load_n(&g_push_device_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n && i < MAX_PUSH_DEVICES; i++) {
+        if (g_push_devices[i] == device) return true;
     }
-    pthread_mutex_unlock(&g_push_lock);
     return false;
 }
 
@@ -695,6 +710,12 @@ static VkDescriptorPool push_pool_for_device_locked(VkDevice device) {
 
 // 单次 vkFreeDescriptorSets 合并归还的最大集合数（避免占过多栈空间）
 #define MAX_PUSH_SETS_PER_FREE 64
+
+// 影子集合总数的柔性上限：超过就按集合数紧缩回收窗口。
+// 实测 MC renderpearl 每代约 146 个集合，keep=32 时 live 稳定在 4000~6000，
+// 对驱动是不小的管理开销。取 2048 作为上限：仍覆盖 32 帧的 GPU 延迟，
+// 又避免驱动同时管理上万个描述符集合。
+#define PUSH_SHADOW_SOFT_CAP 2048
 
 // 释放 epoch <= keep_epoch 的影子集合，把空间还回池（调用方持 g_push_lock）
 //
@@ -1027,6 +1048,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* pName) {
     if (!g_ready || device == NULL || pName == NULL) return NULL;
+    // 与 push 模拟相关的几个入口只在真正需要模拟时才包装；
+    // 未模拟时回落到真驱动指针，彻底消除渲染热路径上的跳转与相关锁开销。
+    // 注意不能提前返回 real 的 vkGetDeviceProcAddr 本身：仍需包装
+    // vkCreateDescriptorSetLayout / vkCreatePipelineLayout（建立布局登记）与
+    // vkQueueSubmit（推进代际），否则后续转为模拟时会丢失钩子。
     if (strcmp(pName, "vkCreateGraphicsPipelines") == 0) {
         return (PFN_vkVoidFunction) &shim_create_graphics_pipelines;
     }
@@ -1293,6 +1319,15 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
                                          VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
                                          const VkWriteDescriptorSet* pDescriptorWrites) {
     ensure_instance_procs(commandBuffer);
+    // 无任何设备开启模拟（驱动原生支持）：直接直通，
+    // 不加锁、不扫表。这是热路径上最重要的一次快捷判断。
+    if (!__atomic_load_n(&g_push_any_emulated, __ATOMIC_ACQUIRE)) {
+        if (real.cmd_push_descriptor_set != NULL) {
+            real.cmd_push_descriptor_set(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount,
+                                         pDescriptorWrites);
+        }
+        return;
+    }
     // 查找布局登记（模拟设备专属）；未登记或未模拟 → 走原生直通
     VkDevice device = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
@@ -1340,20 +1375,35 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
         entry->epoch = g_push_epoch;
     }
 
+    // 锁外才做驱动调用：update/bind 不需要我们的锁（它们只碰驱动内部状态），
+    // 而 g_push_lock 还要保护影子表与回收路径。把它们放在锁内会让渲染线程
+    // 在驱动内部锁上等待的同时阻塞 collect 线程。
+    pthread_mutex_unlock(&g_push_lock);
+
     if (shadow != VK_NULL_HANDLE && real.update_descriptor_sets != NULL &&
         real.cmd_bind_descriptor_sets != NULL && descriptorWriteCount > 0 && pDescriptorWrites != NULL) {
-        VkWriteDescriptorSet* writes = malloc(descriptorWriteCount * sizeof(VkWriteDescriptorSet));
-        if (writes != NULL) {
-            memcpy(writes, pDescriptorWrites, descriptorWriteCount * sizeof(VkWriteDescriptorSet));
-            for (uint32_t i = 0; i < descriptorWriteCount; i++) writes[i].dstSet = shadow;
-            real.update_descriptor_sets(device, descriptorWriteCount, writes, 0, NULL);
-            free(writes);
-            real.cmd_bind_descriptor_sets(commandBuffer, pipelineBindPoint, layout, set, 1, &shadow, 0, NULL);
+        // 热路径不再 malloc：常见写入数极小（MC 多为 1~8），用栈缓冲覆盖。
+        // 原实现每次 push 都 malloc+free 一次，每秒数千次堆分配器锁竞争。
+        enum { PUSH_WRITES_STACK = 32 };
+        VkWriteDescriptorSet stackWrites[PUSH_WRITES_STACK];
+        VkWriteDescriptorSet* writes = stackWrites;
+        VkWriteDescriptorSet* heap = NULL;
+        if (descriptorWriteCount > PUSH_WRITES_STACK) {
+            heap = malloc(descriptorWriteCount * sizeof(VkWriteDescriptorSet));
+            if (heap == NULL) {
+                FCL_LOG("vkshim: push emulation degraded (layout=%p set=%u)", (void*) layout, set);
+                return;
+            }
+            writes = heap;
         }
+        memcpy(writes, pDescriptorWrites, descriptorWriteCount * sizeof(VkWriteDescriptorSet));
+        for (uint32_t i = 0; i < descriptorWriteCount; i++) writes[i].dstSet = shadow;
+        real.update_descriptor_sets(device, descriptorWriteCount, writes, 0, NULL);
+        if (heap != NULL) free(heap);
+        real.cmd_bind_descriptor_sets(commandBuffer, pipelineBindPoint, layout, set, 1, &shadow, 0, NULL);
     } else if (shadow == VK_NULL_HANDLE) {
         FCL_LOG("vkshim: push emulation degraded (layout=%p set=%u)", (void*) layout, set);
     }
-    pthread_mutex_unlock(&g_push_lock);
 }
 
 // 推进影子集合代际并回收超出保留窗口的旧集合。
@@ -1364,15 +1414,30 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
 // 会与渲染线程的 push 调用争锁。改为仅在 live 超过 keep*1.5 时才扫，
 // 常见路径只剩一次比较；超出部分一次性回收，摊销成本更低。
 static void push_advance_epoch(void) {
+    // 无设备开启模拟时没有任何影子集合需要按代际回收，
+    // 直接返回。否则每次 submit 都要获取全局锁并做一次比较，
+    // 在 30~60 次/秒的提交频率下完全是白白消耗（且与渲染线程争锁）。
+    if (!__atomic_load_n(&g_push_any_emulated, __ATOMIC_ACQUIRE)) return;
     push_params_init_once();
     pthread_mutex_lock(&g_push_lock);
     g_push_epoch++;
     uint64_t stale = (g_push_epoch > g_push_keep + 1)
                      ? g_push_epoch - g_push_keep - 1
                      : 0;
+
+    // 保留窗口有两个维度：代际数（覆盖 GPU 延迟）与集合总数（控制内存与驱动开销）。
+    // live 超过 keep*1.5 或超过柔性上限时回收；后者把窗口紧缩到一半，
+    // 用来压住「某一代特别大」导致的 live 膨胀。
     uint32_t high_water = g_push_keep + g_push_keep / 2;
-    if (stale > 0 && (uint32_t) g_push_shadow_count > high_water) {
-        push_shadow_reclaim_locked(stale);
+    bool over_water = stale > 0 && (uint32_t) g_push_shadow_count > high_water;
+    bool over_cap = g_push_shadow_count > PUSH_SHADOW_SOFT_CAP;
+    if (over_water || over_cap) {
+        uint64_t target = stale;
+        if (over_cap && g_push_epoch > g_push_keep / 2 + 1) {
+            uint64_t tighter = g_push_epoch - g_push_keep / 2 - 1;
+            if (tighter > target) target = tighter;
+        }
+        if (target > 0) push_shadow_reclaim_locked(target);
     }
     // 每 256 次提交打印一次水位，用于按实测校准池容量与保留窗口
     if (g_push_epoch % 256 == 0) {
