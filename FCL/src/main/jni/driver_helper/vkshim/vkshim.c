@@ -568,7 +568,7 @@ static bool device_fns_emulated(VkDevice device) {
 // 取 4 代为安全余量。实测 16 代在 16 区块视距下约需 64000 个集合，
 // 正好顶到池上限，故必须收紧
 //
-// 【2026-12-08 第二次修订】窗口 32 -> 128，并修掉回收的 O(n) 热点。
+// 【2026-12-08 修订】窗口最终定为 32，并修掉回收的 O(n) 热点。
 //
 // 原值 4 在 GPU 严重落后时不足：日志里有
 // "Can't keep up! Running 2020ms or 40 ticks behind"，
@@ -618,7 +618,9 @@ static bool g_push_submit_hook_logged;
 //   VKSHIM_PUSH_KEEP=<n>  保留代际窗口（默认 PUSH_SHADOW_EPOCH_KEEP）
 //   VKSHIM_TRACE_PUSH=1   逐次 push / 回收的详细日志
 static uint32_t g_push_keep = PUSH_SHADOW_EPOCH_KEEP;
-static bool g_push_params_init;
+// 用 pthread_once 保证只初始化一次：推送路径可能在多个提交线程上并发进入，
+// 早期的 "if (flag) return; flag = true;" 写法存在数据竞争（未定义行为）。
+static pthread_once_t g_push_params_once = PTHREAD_ONCE_INIT;
 
 // 全局快捷开关：只要还没有任何设备开启 push 模拟，
 // shim_cmd_push_descriptor_set 就可以不加锁、不扫 4096 项布局表，直接直通。
@@ -626,9 +628,7 @@ static bool g_push_params_init;
 // 原实现仍会对每一次 push 做一次持锁全表扫描，白白消耗 CPU。
 static int g_push_any_emulated;
 
-static void push_params_init_once(void) {
-    if (g_push_params_init) return;
-    g_push_params_init = true;
+static void push_params_init_impl(void) {
     const char* keep = getenv("VKSHIM_PUSH_KEEP");
     if (keep != NULL && keep[0] != '\0') {
         long v = strtol(keep, NULL, 10);
@@ -640,6 +640,10 @@ static void push_params_init_once(void) {
         }
     }
     FCL_LOG("vkshim: push keep window = %u (env VKSHIM_PUSH_KEEP)", g_push_keep);
+}
+
+static void push_params_init_once(void) {
+    pthread_once(&g_push_params_once, push_params_init_impl);
 }
 
 static void register_device_push_emulation(VkDevice device) {
@@ -718,6 +722,15 @@ static VkDescriptorPool push_pool_for_device_locked(VkDevice device) {
 #define PUSH_SHADOW_SOFT_CAP 2048
 
 // 释放 epoch <= keep_epoch 的影子集合，把空间还回池（调用方持 g_push_lock）
+//
+// ⚠ 已知限制（重要，勿误认为此路径是同步安全的）：
+// 本函数按「提交代际」推断某代影子集合是否仍可能被 GPU 引用，这是启发式，
+// 而非同步。规范上正确做法是用 VkFence / timeline semaphore 精确追踪每个
+// 集合最后一次被提交使用的时间点（参见历史提交 6f028f2b 的尝试，因驱动兼容
+// 问题在 c3ef1f6c 回退）。因此存在一个理论窗口：若应用跨多帧复用同一个
+// command buffer，且该 buffer 引用了早于 keep 窗口的集合，则可能读到已释放
+// 的描述符集合。默认 keep=32 代（约 0.5~1 秒）在实践中足以覆盖常见提交延迟。
+// 若要彻底修正，需引入基于 fence 的精确生命周期管理，不要仅调大 keep。
 //
 // 表按 epoch 升序追加（g_push_epoch 单调递增），因此待回收项必然是数组前缀。
 // 原实现逐条 swap-remove 会打乱这个顺序、且每次都要扫完整张表；
@@ -1410,7 +1423,7 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
 // 集合在被提交中的命令缓冲引用期间不可释放，故按提交次数保留若干代作为安全窗口。
 //
 // 回收采用「高水位门控」：push_shadow_reclaim_locked 需要全表扫描（O(live)），
-// 若每次 submit 都扫一遍，128 代窗口下每帧要扫上万个条目且全程持 g_push_lock，
+// 若每次 submit 都扫一遍，窗口内每帧要扫上万条目且全程持 g_push_lock，
 // 会与渲染线程的 push 调用争锁。改为仅在 live 超过 keep*1.5 时才扫，
 // 常见路径只剩一次比较；超出部分一次性回收，摊销成本更低。
 static void push_advance_epoch(void) {
