@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   sync:
+    if: github.repository_owner == 'FCL-Team'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout FoldCraftLauncher
