@@ -43,6 +43,16 @@ android {
         file("${rootDir}/local.properties").inputStream().use { localProperty.load(it) }
     }
     val pwd = System.getenv("FCL_KEYSTORE_PASSWORD") ?: localProperty?.getProperty("pwd")
+    // fork 专属签名证书：密码只从环境变量 / local.properties 读取，密钥文件不进仓库。
+    // CI 侧由 workflow 从 secrets.FORK_KEYSTORE_BASE64 还原成 fork-key.p12（见 .github/workflows/build.yml）。
+    val forkPwd = System.getenv("FORK_KEYSTORE_PASSWORD") ?: localProperty?.getProperty("fork.pwd")
+    val forkStoreFile = rootProject.file("fork-key.p12")
+    // fork 构建开关：CI 通过 FCL_FORK_BUILD=true 打开。
+    // 默认关闭，这样本文件的改动即使被合回上游，也不会改变上游的包名与签名。
+    val forkBuild = (System.getenv("FCL_FORK_BUILD") ?: localProperty?.getProperty("fork.build") ?: "false")
+        .equals("true", ignoreCase = true)
+    // 只有密钥文件与密码同时存在才启用 fork 证书，避免本地无密钥时配置阶段直接失败
+    val forkSigningReady = forkBuild && forkStoreFile.exists() && !forkPwd.isNullOrBlank()
     val curseApiKey = System.getenv("CURSE_API_KEY") ?: localProperty?.getProperty("curse.api.key")
     val oauthApiKey = System.getenv("OAUTH_API_KEY") ?: localProperty?.getProperty("oauth.api.key")
     // 命令行 -Darch 优先；local.properties 仅在命令行未指定时生效
@@ -65,6 +75,16 @@ android {
             storePassword = "FCL-Debug"
             keyAlias = "FCL-Debug"
             keyPassword = "FCL-Debug"
+        }
+        // fork 正式发布用证书（PKCS12，alias 与密码由 secrets 提供，文件不入库）
+        if (forkSigningReady) {
+            create("FCLForkKey") {
+                storeFile = forkStoreFile
+                storePassword = forkPwd
+                keyAlias = System.getenv("FORK_KEY_ALIAS") ?: "FCL-Fork"
+                keyPassword = forkPwd
+                storeType = "PKCS12"
+            }
         }
         // minSdk 26 ≥ 24，v1 已无必要，统一启用 v2 + v3 签名方案
         configureEach {
@@ -93,7 +113,16 @@ android {
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("FCLKey")
+            if (forkBuild) {
+                // fork 正式版：com.tungsten.fcl.fork，与官方版共存
+                signingConfig = signingConfigs.getByName(if (forkSigningReady) "FCLForkKey" else "FCLKey")
+                applicationIdSuffix = ".fork"
+                // FileProvider authority 必须与 ${applicationId}.provider 一致
+                resValue("string", "file_browser_provider", "com.tungsten.fcl.fork.provider")
+            } else {
+                // 非 fork 构建（上游）：保持原有行为
+                signingConfig = signingConfigs.getByName("FCLKey")
+            }
         }
         getByName("debug") {
             isMinifyEnabled = false
@@ -101,10 +130,17 @@ android {
         }
         create("fordebug") {
             initWith(getByName("debug"))
-            applicationIdSuffix = ".debug"
-            signingConfig = signingConfigs.getByName("FCLDebugKey")
-            // 与 FileProvider authority（${applicationId}.provider）保持一致（原 FCLLibrary 模块的 resValue）
-            resValue("string", "file_browser_provider", "com.tungsten.fcl.debug.provider")
+            if (forkBuild) {
+                // fork 预发布版：com.tungsten.fcl.fork.debug
+                applicationIdSuffix = ".fork.debug"
+                signingConfig = signingConfigs.getByName(if (forkSigningReady) "FCLForkKey" else "FCLDebugKey")
+                resValue("string", "file_browser_provider", "com.tungsten.fcl.fork.debug.provider")
+            } else {
+                applicationIdSuffix = ".debug"
+                signingConfig = signingConfigs.getByName("FCLDebugKey")
+                // 与 FileProvider authority（${applicationId}.provider）保持一致（原 FCLLibrary 模块的 resValue）
+                resValue("string", "file_browser_provider", "com.tungsten.fcl.debug.provider")
+            }
         }
         configureEach {
             resValue("string", "app_version", defaultConfig.versionName.toString())

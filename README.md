@@ -33,7 +33,8 @@
 - **对上游的改动（简要）**：全部改动集中在 `adapt/mali-vulkan-shim` 分支（见[提交历史](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim)），会随上游同步持续更新；`main` 分支与上游保持一致，仅用于同步上游。当前主要改动：
   - 为 MediaTek 天玑 9200+（Mali-G715-Immortalis）补齐 Vulkan 驱动缺失的 `push_descriptor` 与 descriptor `divisor` 能力（`vkshim.c`）——自 [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399) 起的一组提交；
   - 移除启动时的夸克网盘推广弹窗——[`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130)；
-  - CI：构建成功后自动发布 `1.3.5.x-<短提交哈希>` 的预发布构建（含 APK）——[`4a756ce1`](https://github.com/3d5028/FoldCraftLauncher/commit/4a756ce1)。
+  - 包名与签名：正式版包名为 `com.tungsten.fcl.fork`，预发布版为 `com.tungsten.fcl.fork.debug`，均可与官方版 `com.tungsten.fcl` 共存；本 fork 使用独立签名证书（私钥不入库，仅存于 CI secrets），因此不能与官方版互相覆盖安装；
+  - CI：分支构建成功后自动发布 `1.3.5.x-<短提交哈希>` 的预发布构建；打 tag 构建则发布正式版（均含 APK）。
 - **致谢**：谨向 [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher)、[HMCL](https://github.com/HMCL-dev/HMCL) 与 [PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher) 的开发者及贡献者致谢；上游代码版权归原作者所有。
 - **许可证**：沿用上游的 [GPL-3.0](./LICENSE) 许可证。
 

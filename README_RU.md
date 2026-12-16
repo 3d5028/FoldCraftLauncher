@@ -33,7 +33,8 @@
 - **Кратко об изменениях относительно upstream**: все изменения находятся в ветке `adapt/mali-vulkan-shim` ([история коммитов](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim)) и обновляются вместе с синхронизацией upstream; ветка `main` полностью совпадает с upstream и используется только для синхронизации. Основные изменения сейчас:
   - Добавлены отсутствующие в драйверах MediaTek Dimensity 9200+ (Mali-G715-Immortalis) возможности Vulkan `push_descriptor` и `descriptor divisor` (`vkshim.c`) — серия коммитов, начиная с [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399);
   - Удалено рекламное окно Quark при запуске — [`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130);
-  - CI: после успешной сборки автоматически публикуется предварительный релиз `1.3.5.x-<short-sha>` (с APK) — [`4a756ce1`](https://github.com/3d5028/FoldCraftLauncher/commit/4a756ce1).
+  - Имена пакетов и подпись: стабильная сборка использует `com.tungsten.fcl.fork`, предварительная — `com.tungsten.fcl.fork.debug`; обе могут устанавливаться вместе с официальной `com.tungsten.fcl`. Форк подписан собственным сертификатом (закрытый ключ не хранится в репозитории, а только в CI secrets), поэтому установить его поверх официальной сборки (или наоборот) нельзя;
+  - CI: после успешной сборки ветки автоматически публикуется предварительный релиз `1.3.5.x-<short-sha>`; сборка по тегу публикует стабильный релиз (с APK).
 - **Благодарности**: спасибо разработчикам и участникам [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher), [HMCL](https://github.com/HMCL-dev/HMCL) и [PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher). Права на код upstream принадлежат его авторам.
 - **Лицензия**: как и в upstream — [GPL-3.0](./LICENSE).
 

@@ -5,6 +5,10 @@ build/
 # Local configuration file (sdk path, etc)
 local.properties
 
+# fork 签名密钥（只存在于 CI secrets / 本地，永不入库）
+fork-key.p12
+fork-key.jks
+
 # Log/OS Files
 *.log
 
