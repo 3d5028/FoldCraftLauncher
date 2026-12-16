@@ -19,6 +19,30 @@
 🌍 **Language**  
 [简体中文](./README.md) | English | [Русский язык](./README_RU.md)
 
+---
+
+## ⚠️ Disclaimer · About this fork
+
+> **This repository is an unofficial third-party fork of [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher). It has no affiliation with, endorsement from, or authorization by the FCL-Team, and does not represent the official project.**
+
+- **No warranty**: this repository and its build artifacts are provided "as is", without warranty of any kind, express or implied (including but not limited to availability, stability, or data integrity). Use at your own risk; evaluate the risks yourself and back up your data.
+- **AI involvement**: some changes in this fork were made with the assistance of an AI assistant (marked `[AI-Assisted]` in commit messages) and reviewed by the maintainer before being committed. AI-assisted code may still contain defects — use at your own discretion.
+- **Not the official project**: this project is not affiliated with Mojang Studios / Microsoft. Minecraft is a trademark of Mojang Studios. The upstream project and its contributors are not responsible for any changes made in this fork. Builds from this fork are not compatible with official builds.
+- **Where to report issues**: report problems with official upstream features to the [upstream repository](https://github.com/FCL-Team/FoldCraftLauncher/issues); report problems caused by this fork's changes (Mali GPU adaptation, removed promotional popup, etc.) to [this repository's issues](https://github.com/3d5028/FoldCraftLauncher/issues). Please do not report fork-specific problems upstream.
+- **Maintenance frequency**: this fork is maintained by an individual in their spare time. Updates and maintenance may be very infrequent; upstream syncing, bug fixes and releases are **not guaranteed**.
+- **Changes to upstream (summary)**: all changes live on the `adapt/mali-vulkan-shim` branch ([commit history](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim)) and are updated along with upstream syncing; `main` is kept identical to upstream and used only for syncing. Current main changes:
+  - Adds the Vulkan `push_descriptor` and descriptor `divisor` capabilities missing from MediaTek Dimensity 9200+ (Mali-G715-Immortalis) drivers (`vkshim.c`) — a series of commits starting from [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399);
+  - Removes the Quark cloud-drive promotional popup on launch — [`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130);
+  - CI: automatically publishes a `1.3.5.x-<short-sha>` pre-release build (with APKs) after every successful build — [`4a756ce1`](https://github.com/3d5028/FoldCraftLauncher/commit/4a756ce1).
+- **Acknowledgements**: thanks to the developers and contributors of [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher), [HMCL](https://github.com/HMCL-dev/HMCL) and [PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher). All upstream code remains copyright of its original authors.
+- **License**: same as upstream — [GPL-3.0](./LICENSE).
+
+---
+
+## 📄 Original project README (unmodified)
+
+> The following is the original README of [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher), reproduced unchanged. Statements such as "we" refer to the upstream project, not to this fork.
+
 > ✨ **Project Introduction**  
 > 「Fold Craft Launcher」 is a Minecraft: Java Edition launcher for Android platforms developed by the FCL Team. Built upon the core functionalities of [HMCL](https://github.com/HMCL-dev/HMCL) and using the [Amethyst-Android](https://github.com/AngelAuraMC/Amethyst-Android) backend, it enables users to enjoy Java Edition MC on mobile devices, supporting mod loading and operation across all versions.
 
