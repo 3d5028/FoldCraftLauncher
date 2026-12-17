@@ -605,6 +605,9 @@ static int g_push_device_count;
 static VkDescriptorPool g_push_pools[MAX_PUSH_DEVICES];
 static struct push_layout_entry g_push_layouts[MAX_PUSH_LAYOUTS];
 static int g_push_layout_count;
+// 最近一次命中的布局表下标：push 调用高度集中在少数 layout 上，
+// 命中时免去对最多 4096 项的线性扫描（命中判定带 layout 指针相等校验）
+static int g_push_last_layout_index = -1;
 static struct push_shadow_entry g_push_shadows[MAX_PUSH_SHADOWS];
 static int g_push_shadow_count;
 static uint64_t g_push_epoch = 1;
@@ -716,10 +719,11 @@ static VkDescriptorPool push_pool_for_device_locked(VkDevice device) {
 #define MAX_PUSH_SETS_PER_FREE 64
 
 // 影子集合总数的柔性上限：超过就按集合数紧缩回收窗口。
-// 实测 MC renderpearl 每代约 146 个集合，keep=32 时 live 稳定在 4000~6000，
-// 对驱动是不小的管理开销。取 2048 作为上限：仍覆盖 32 帧的 GPU 延迟，
-// 又避免驱动同时管理上万个描述符集合。
-#define PUSH_SHADOW_SOFT_CAP 2048
+// 实测 MC 26.3 每代约 60 个影子集合：批处理回收下 live 在 keep~2·keep 间
+// 波动（32~64 代 ≈ 1900~3800 个），取 4096 作为上限，仍远低于表上限
+// 65536 与池 maxSets=131072。旧值 2048 是按「每代 146」的旧数据定的，
+// 在批处理窗口未满时就会触发窗口减半。
+#define PUSH_SHADOW_SOFT_CAP 4096
 
 // 释放 epoch <= keep_epoch 的影子集合，把空间还回池（调用方持 g_push_lock）
 //
@@ -1341,19 +1345,35 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
         }
         return;
     }
-    // 查找布局登记（模拟设备专属）；未登记或未模拟 → 走原生直通
+    // 查找布局登记（模拟设备专属）；未登记或未模拟 → 走原生直通。
+    // 原实现先加锁查表、解锁判断、再加锁分配，每次 push 两次持锁；
+    // 且两次持锁之间 layout 可能被销毁（TOCTOU）。合并为一次持锁：
+    // 查表、校验与影子集合分配都在同一把锁内完成。
     VkDevice device = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_push_lock);
-    for (int i = 0; i < g_push_layout_count; i++) {
-        if (g_push_layouts[i].layout == layout) {
-            device = g_push_layouts[i].device;
-            if (set < g_push_layouts[i].setCount) setLayout = g_push_layouts[i].setLayouts[set];
-            break;
+    int hit = -1;
+    // 快路：上一次命中的布局（push 调用集中于少数 layout）
+    // 索引可能因 vkDestroyPipelineLayout 的 swap-remove 失效，故必须校验布局相等
+    if (g_push_last_layout_index >= 0 && g_push_last_layout_index < g_push_layout_count &&
+        g_push_layouts[g_push_last_layout_index].layout == layout) {
+        hit = g_push_last_layout_index;
+    }
+    if (hit < 0) {
+        for (int i = 0; i < g_push_layout_count; i++) {
+            if (g_push_layouts[i].layout == layout) {
+                hit = i;
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&g_push_lock);
+    if (hit >= 0) {
+        device = g_push_layouts[hit].device;
+        if (set < g_push_layouts[hit].setCount) setLayout = g_push_layouts[hit].setLayouts[set];
+        g_push_last_layout_index = hit;
+    }
     if (device == VK_NULL_HANDLE || !device_push_emulated(device) || setLayout == VK_NULL_HANDLE) {
+        pthread_mutex_unlock(&g_push_lock);
         if (real.cmd_push_descriptor_set != NULL) {
             real.cmd_push_descriptor_set(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount,
                                          pDescriptorWrites);
@@ -1362,8 +1382,7 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
         }
         return;
     }
-
-    pthread_mutex_lock(&g_push_lock);
+    // 以下仍持 g_push_lock（上面校验通过后未解锁）
     if (g_push_shadow_count >= MAX_PUSH_SHADOWS) {
         // 表满：先回收上一代之前的，仍不足则回收所有非当前代际的旧集合
         push_shadow_reclaim_locked(g_push_epoch > 1 ? g_push_epoch - 1 : 1);
@@ -1422,10 +1441,12 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
 // 推进影子集合代际并回收超出保留窗口的旧集合。
 // 集合在被提交中的命令缓冲引用期间不可释放，故按提交次数保留若干代作为安全窗口。
 //
-// 回收采用「高水位门控」：push_shadow_reclaim_locked 需要全表扫描（O(live)），
-// 若每次 submit 都扫一遍，窗口内每帧要扫上万条目且全程持 g_push_lock，
-// 会与渲染线程的 push 调用争锁。改为仅在 live 超过 keep*1.5 时才扫，
-// 常见路径只剩一次比较；超出部分一次性回收，摊销成本更低。
+// 回收采用「按代际批处理」：push_shadow_reclaim_locked 的代价有两部分——
+// 扫过过期前缀 + memmove 整个剩余表（O(live)），以及一次 vkFreeDescriptorSets。
+// 旧的高水位门控按集合数判定，阈值 keep*1.5=48 远小于实测 live（600~2000），
+// 条件实际恒真，等于每次 submit 都整表 memmove 并逐代 free。
+// 改为每累积 keep/4 代才回收一次：memmove/free 频率降 8 倍，
+// live 上界从 keep+1 代放宽到 keep + keep/4 代，仍在 1.5×keep 高水位内。
 static void push_advance_epoch(void) {
     // 无设备开启模拟时没有任何影子集合需要按代际回收，
     // 直接返回。否则每次 submit 都要获取全局锁并做一次比较，
@@ -1439,12 +1460,13 @@ static void push_advance_epoch(void) {
                      : 0;
 
     // 保留窗口有两个维度：代际数（覆盖 GPU 延迟）与集合总数（控制内存与驱动开销）。
-    // live 超过 keep*1.5 或超过柔性上限时回收；后者把窗口紧缩到一半，
-    // 用来压住「某一代特别大」导致的 live 膨胀。
-    uint32_t high_water = g_push_keep + g_push_keep / 2;
-    bool over_water = stale > 0 && (uint32_t) g_push_shadow_count > high_water;
-    bool over_cap = g_push_shadow_count > PUSH_SHADOW_SOFT_CAP;
-    if (over_water || over_cap) {
+    // 每累积 keep/4 代未回收的过期集合才扫一次（批处理）；
+    // 超过柔性上限时立即回收并把窗口紧缩到一半，用来压住「某一代特别大」导致的 live 膨胀。
+    uint64_t reclaim_span = g_push_keep / 4;
+    if (reclaim_span == 0) reclaim_span = 1;
+    bool due = stale > 0 && (stale % reclaim_span) == 0;
+    bool over_cap = (uint32_t) g_push_shadow_count > PUSH_SHADOW_SOFT_CAP;
+    if (stale > 0 && (due || over_cap)) {
         uint64_t target = stale;
         if (over_cap && g_push_epoch > g_push_keep / 2 + 1) {
             uint64_t tighter = g_push_epoch - g_push_keep / 2 - 1;

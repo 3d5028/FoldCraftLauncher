@@ -69,22 +69,34 @@ public class GameOption {
                 }
             }
 
-            parameterMap.clear();
-
+            HashMap<String, String> loaded = new HashMap<>();
+            boolean complete = true;
             try {
                 BufferedReader reader = new BufferedReader(new FileReader(optionFile));
                 String line;
                 while ((line = reader.readLine()) != null) {
                     int firstColonIndex = line.indexOf(':');
                     if (firstColonIndex < 0) {
-                        Logging.LOG.log(Level.INFO, "No colon on line \"" + line + "\", skipping");
+                        if (!line.trim().isEmpty()) {
+                            // 非空行却没有冒号：通常是游戏进程写 options.txt 期间
+                            // FileObserver 触发读到的半截快照（如 "textureFi"）。
+                            // 这份快照不完整，整次读取作废，等下一次 MODIFY 重读。
+                            Logging.LOG.log(Level.INFO, "No colon on line \"" + line + "\", discarding partial snapshot");
+                            complete = false;
+                        }
                         continue;
                     }
-                    parameterMap.put(line.substring(0, firstColonIndex), line.substring(firstColonIndex + 1));
+                    loaded.put(line.substring(0, firstColonIndex), line.substring(firstColonIndex + 1));
                 }
                 reader.close();
             } catch (IOException e) {
                 Logging.LOG.log(Level.WARNING, "Could not load options.txt", e);
+                return;
+            }
+
+            if (complete || parameterMap.isEmpty()) {
+                parameterMap.clear();
+                parameterMap.putAll(loaded);
             }
         }
     }
