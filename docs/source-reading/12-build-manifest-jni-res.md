@@ -4,7 +4,9 @@
 
 ## 一、构建脚本要点（FCL/build.gradle.kts）
 
-**变体矩阵**：`applicationId com.tungsten.fcl`，versionCode 1335 / versionName 1.3.3.5，compileSdk 35 / minSdk 26 / targetSdk 34，Java 17 + core library desugaring，NDK 27.0.12077973。共 3 个 buildType：`release`/`debug` 均用正式证书 FCLKey（key-store.jks，密码取 `FCL_KEYSTORE_PASSWORD` 环境变量或 local.properties）签名且不混淆；`fordebug`（testBuildType）继承 debug，id 加 `.debug` 后缀，用 debug-key.jks，并生成 resValue `file_browser_provider`。每个变体均注入 resValue：`app_version`/`curse_api_key`/`oauth_api_key`。
+**变体矩阵**：`applicationId com.tungsten.fcl`，versionCode 1353 / versionName 1.3.5.3，compileSdk 35 / minSdk 26 / targetSdk 34，Java 17 + core library desugaring，NDK 27.0.12077973。共 3 个 buildType：`release`/`debug` 均用正式证书 FCLKey（key-store.jks，密码取 `FCL_KEYSTORE_PASSWORD` 环境变量或 local.properties）签名且不混淆；`fordebug`（testBuildType）继承 debug，id 加 `.debug` 后缀，用 debug-key.jks，并生成 resValue `file_browser_provider`。每个变体均注入 resValue：`app_version`/`curse_api_key`/`oauth_api_key`。
+
+**fork 构建（本 fork 特有，`FCL_FORK_BUILD=true` 或 local.properties `fork.build=true` 开启，默认关）**：`release` → `applicationIdSuffix .fork`、`fordebug` → `.fork.debug`（`debug` 变体仍为 `.debug`）；开启时若 `fork-key.p12`（来自 CI secrets `FORK_KEYSTORE_BASE64`）与 `FORK_KEYSTORE_PASSWORD` 齐全，签名改用 `FCLForkKey`，否则回退 FCLKey。FileProvider authority 同步改为 `${applicationId}.provider`。
 
 **arch 处理**：通过 `-Darch`（或 local.properties 的 `arch=arm64`，命令行优先）驱动两条链路：① `splits.abi` 仅在非 all 时启用并 include 对应 ABI；② `filterJreAssets`（自定义 Sync 任务）从 `src/main/jreAssets` 过滤 JRE 包，非 all 构建只保留 `version`、`universal.tar.xz` 和当前架构的 `bin-<arch>.tar.xz`，显式声明 arch 输入防止切换架构后任务不重跑。产物重命名为 `FCL-{buildType}-{version}-{abi}.apk`。
 
@@ -14,15 +16,15 @@
 
 ## 二、Manifest 组件清单
 
-**权限（17 项）**：存储三件套（READ/WRITE/MANAGE_EXTERNAL_STORAGE）、INTERNET、网络状态两项、WAKE_LOCK、VIBRATE、REQUEST_INSTALL/DELETE_PACKAGES、FOREGROUND_SERVICE（含 dataSync、connectedDevice 子类型）、POST_NOTIFICATIONS、HIGH_SAMPLING_RATE_SENSORS（输入采样）、RECORD_AUDIO。
+**权限（17 项）**：存储三件套（READ/WRITE/MANAGE_EXTERNAL_STORAGE）、INTERNET、网络状态两项、WAKE_LOCK、VIBRATE、REQUEST_INSTALL/DELETE_PACKAGES、FOREGROUND_SERVICE（含 dataSync、connectedDevice 与 **specialUse** 子类型）、POST_NOTIFICATIONS、HIGH_SAMPLING_RATE_SENSORS（输入采样）、RECORD_AUDIO。
 
 **Activity（9 个）**：SplashActivity（LAUNCHER 入口，Theme.Splash，横屏）；MainActivity、WebActivity、ControllerActivity（虚拟手柄编辑）、ShellActivity（竖屏终端）、JVMActivity（游戏运行界面，alwaysRetainTaskState）；**JVMCrashActivity 运行于独立进程 `:crash`**；另有 fcllibrary 的 FileBrowserActivity、CrashReportActivity。activity-alias `ImportActivity` 承接 zip/7z/mrpack 的 VIEW 打开实现整合包导入。
 
-**Service（3 个）**：`ProcessService`（下载进程，**独立进程 `:jvm`**，dataSync 前台）、`DownloadService`（com.mio.download，dataSync）、`TerracottaVPNService`（BIND_VPN_SERVICE，connectedDevice|dataSync，声明 `android.net.VpnService` action）。
+**Service（4 个）**：`ProcessService`（下载进程，**独立进程 `:jvm`**，dataSync 前台）、`DownloadService`（com.mio.download，dataSync）、`GameService`（com.mio.service，specialUse 前台：游戏会话保活，JVMActivity 启动/退出时 start/stop）、`TerracottaVPNService`（BIND_VPN_SERVICE，connectedDevice|dataSync，声明 `android.net.VpnService` action）。
 
 **Provider（3 个）**：`FolderProvider`（自定义 DocumentsProvider，authority `${applicationId}.document.provider`，需 MANAGE_DOCUMENTS）、FileProvider（`${applicationId}.provider`）、CrashReporterInitProvider。**queries**：`net.kdt.pojavlaunch.ffmpeg` 包、MAIN intent、TTS_SERVICE。Application 特性：largeHeap、isGame、allowNativeHeapPointerTagging=false、requestLegacyExternalStorage、cleartext 放行。
 
-## 三、JNI 库清单（12 个 so 目标，src/main/jni/）
+## 三、JNI 库清单（14 个 so 目标，src/main/jni/）
 
 | 库 | 职责 |
 |---|---|
@@ -30,6 +32,8 @@
 | `pojavexec_awt` | awt_bridge.c：Dalvik 与 OpenJDK 双 VM 间的 AWT 事件桥 |
 | `fcl` | fcl_loader.c：基于 ByteHook 的加载器（exit trap 等） |
 | `linkerhook` | 拦截 libvulkan 加载器的 android_dlopen_ext，懒创建 Turnip 驱动命名空间（`-z global`） |
+| `vulkan_check` | Vulkan 设备能力检测（dlopen 系统 libvulkan 或经 linkerhook 加载自定义驱动，枚举物理设备读 apiVersion/扩展/特性，结果经 JNI 回传 Kotlin 层；Kotlin 侧 `com.mio.device.VulkanChecker` / `VulkanCheckManager`） |
+| `vkshim` | 系统 Vulkan 加载器包装层（`driver_helper/vkshim/vkshim.c`）：按物理设备补齐驱动缺口——divisor 谎报/转接、fillModeNonSolid 降级模拟，以及 **VK_KHR_push_descriptor 模拟**（影子描述符集按提交代际批量回收，见头条注释；本 fork 主要改动所在） |
 | `androidnsbypass` | Android linker namespace 绕过工具（vendor 自 Amethyst，MIT） |
 | `glxshim` | 为 LWJGL<3.3.5 提供 `glXGetProcAddress` 符号 |
 | `jsound` | OpenJDK libjsound 核心（vendor jdk17u）+ jsound_openal.c 的 OpenAL 后端 + jdk8_compat.c，服务 jre8/17/21/25 四代 |

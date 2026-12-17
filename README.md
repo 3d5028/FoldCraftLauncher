@@ -31,7 +31,7 @@
 - **问题反馈请分清归属**：官方原版功能的问题请反馈给[上游仓库](https://github.com/FCL-Team/FoldCraftLauncher/issues)；由本 fork 的改动引起的问题（Mali GPU 适配、去除推广弹窗等）请反馈到[本仓库 issues](https://github.com/3d5028/FoldCraftLauncher/issues)。请勿把本仓库的问题提给官方。
 - **维护频率**：本仓库由个人在业余时间维护，更新与维护频率可能很低，上游同步、Bug 修复和版本发布**均不保证及时**。
 - **对上游的改动（简要）**：全部改动集中在 `adapt/mali-vulkan-shim` 分支（见[提交历史](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim)），会随上游同步持续更新；`main` 分支与上游保持一致，仅用于同步上游。当前主要改动：
-  - 为 MediaTek 天玑 9200+（Mali-G715-Immortalis）补齐 Vulkan 驱动缺失的 `push_descriptor` 与 descriptor `divisor` 能力（`vkshim.c`）——自 [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399) 起的一组提交；
+  - 为 MediaTek 天玑 9200+（Mali-G715-Immortalis）补齐 Vulkan 驱动缺失的 `push_descriptor` 与 descriptor `divisor` 能力（`vkshim.c`）——自 [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399) 起的一组提交；含影子描述符集按提交代际批量回收与 push 热路径单锁快路等性能优化（[`d291bb59`](https://github.com/3d5028/FoldCraftLauncher/commit/d291bb59)），以及修复游戏写 `options.txt` 的半截快照被采纳；
   - 移除启动时的夸克网盘推广弹窗——[`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130)；
   - 包名与签名：正式版包名为 `com.tungsten.fcl.fork`，预发布版为 `com.tungsten.fcl.fork.debug`，均可与官方版 `com.tungsten.fcl` 共存；本 fork 使用独立签名证书（私钥不入库，仅存于 CI secrets），因此不能与官方版互相覆盖安装；
   - CI：分支构建成功后自动发布 `1.3.5.x-<短提交哈希>` 的预发布构建；打 tag 构建则发布正式版（均含 APK）。

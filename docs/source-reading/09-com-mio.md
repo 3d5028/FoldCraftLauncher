@@ -1,24 +1,16 @@
 # com.mio 包（新代码层）
 
-范围：`FCL/src/main/java/com/mio/` 全部 91 个文件、约 13600 行，Kotlin 为主。子包：cache、controlconverter、data（favorite）、datastore、dialog、download、flite、manager、minecraft、plugin、promo、skin、touchcontroller、ui（adapter/dialog/popup/view/widget）、util。
+范围：`FCL/src/main/java/com/mio/` 全部 111 个文件、约 16250 行，Kotlin 为主（2026-12-17 校）。子包：cache、controlconverter、data（favorite）、datastore、device（Vulkan 能力检测与依赖表）、dialog、download、flite、manager、minecraft、plugin、service（GameService 游戏会话保活前台服务）、skin、touchcontroller、ui（adapter/dialog/popup/view/widget）、util。本 fork 已删除 promo/（QuarkPromo 推广弹窗）整个子包。
 
 整体风格：Kotlin object 单例 + 懒初始化 + `StateFlow` 状态流 + DataStore/Room 持久化；对外给 Java 侧用 `@JvmStatic`/`@JvmField` 暴露静态入口。被 `com.tungsten` 侧约 110 个文件引用，是事实上的"新基础设施层"。
 
-## 1. datastore — DataStore 持久化体系（5 文件）
+## 1. datastore — DataStore 持久化体系（3 文件，合并为单文件 AppSettings）
 
-全部走 **Jetpack DataStore + kotlinx.serialization JSON**（非 Proto），统一模式：`val Context.xxxDataStore by dataStore(fileName, serializer)`，serializer 手写 `readFrom/writeTo`（IO 线程写、解析失败回落 defaultValue）。五个存储：
-
-| 文件 | 数据 | 持久化文件 |
-|---|---|---|
-| `PluginSetting.kt` | `PluginPreference`：disabledPlugins（禁用插件包名）、rendererEnvPrefs（v2 渲染器插件环境变量，双层 Map<包名,<键,值>>）、MioLibPatcher 四个开关 | `plugin_settings.json` |
-| `SkinAnimationSetting.kt` | 动画 id（注册表默认 idle）、solidLayerEnabled、upperBodySeparated | `skin_animation_settings.json` |
-| `GameItemBarSetting.kt` | 物品栏滑选/双击换手 | `game_item_bar_settings.json` |
-| `GuideSetting.kt` | 已展示引导 tag 列表 | `guide_settings.json` |
-| `LaunchCountSetting.kt` | 总启动数、保底计数、pendingPopup（夸克推广） | `launch_count_settings.json` |
+全部走 **Jetpack DataStore + kotlinx.serialization JSON**（非 Proto）。现为**单一文件 app_settings.json**（`Context.appSettingsDataStore`，`AppSettingsPreference` 聚合各领域 data class，字段默认值即出厂设置；serializer `Json { ignoreUnknownKeys = true }` 容错解码，`LegacySettingsMigration` 首次读写时把旧的分文件设置合并进来并删除旧文件）。领域：`gameItemBar`、`guide`（已展示引导 tag）、`modSort`（ModSortManager）、`plugin`（disabledPlugins / rendererEnvPrefs / MioLibPatcher 四开关）、`skinAnimation`（animationId + solidLayerEnabled + upperBodySeparated + tapSoundEnabled）、`vulkanCheck`（VulkanCheckRecord 缓存）、`versionPin`（按 Profile 的置顶列表）。另有 `ModSortSetting.kt`（ModSortManager）与 `VersionPinSetting.kt`（VersionPinManager）两个 StateFlow 门面缓存读写。
 
 注意：主设置（Profile/版本设置）仍走老的 fcl setting 体系，DataStore 只管新增功能。
 
-## 2. plugin — 插件体系（8 文件）
+## 2. plugin — 插件体系（9 文件）
 
 - **`PluginManager`**：统一扫描注册中心。`scan()` 用 `queryIntentActivities(GET_META_DATA)` 枚举非系统应用，按 meta-data 布尔 `fclPlugin`、`fclPlugin_V2`、`FCLNativePlugin` 识别插件（一个应用可多类型），FFmpeg 插件固定包名 `net.kdt.pojavlaunch.ffmpeg` 单独探测。产出 `PluginApp(packageName,label,version,icon,types,appInfo,lastUpdateTime)`。禁用集合放 `MutableStateFlow<Set<String>>` + DataStore 落盘；`ensureDisabledLoaded` 用 double-check + `runBlocking` 首次同步加载（未加载完视为启用）；`invalidate()` 处理进程感知不到的卸载/安装；`refreshAll` 联动刷 Renderer/Driver/NativeLib 三个插件表。
 - **`AbstractPlugin<T>`**：模板基类，`items` 属性 getter 懒初始化（首次访问扫描 `enabledApps` 并逐个 `parse(app)`），`refresh()` 清表重扫。
@@ -42,18 +34,18 @@
 - **`DownloadService`**：纯保活壳（只 startForeground 承载通知与进程优先级），任务空时立即自停，START_NOT_STICKY。
 - UI 侧配套：`ui/view/DownloadSlidePanel`（右菜单列内容，注册 `FetchTask.speedEvent` weak 监听显示全局速度）+ `DownloadListAdapter`（ListAdapter，bind/unbind 严格配对进度监听防回收视图泄漏；待安装态点击安装/丢弃）。
 
-## 5. skin — 3D 皮肤渲染（9 文件，作者重写）
+## 5. skin — 3D 皮肤渲染（21 文件，作者重写；GLES2 手写模型，无 GLTF）
 
-架构：`SkinViewer`（TextureView + EGL14 + HandlerThread 渲染线程）→ `SkinRenderer`（GLES2 渲染器）→ `GltfPlayerModel`（classic/slim 双实例）→ `GltfModel`（GLTF 解析/层级/动画）+ `SolidSkinLayer`（体素第二层）。
+架构：`SkinViewer`（TextureView + EGL14 + HandlerThread 渲染线程）→ `SkinRenderer`（GLES2 渲染器）→ `PlayerModel`（部件层级，几何尺寸/轴心对齐 skinview3d PlayerObject）+ `BoxMesh`（标准盒式 UV 立方体）+ `SolidSkinLayer`（体素第二层）+ `PlayerAnimation` 各子类。
 
-- **SkinViewer**：替代旧 GLSurfaceView，`setOpaque(false)` 参与视图透明合成；Choreographer vsync 驱动帧循环，**60fps 上限**（帧间隔 16ms，高刷屏跳帧）；`onSurfaceTextureDestroyed` 时 UI 线程 `CountDownLatch` 同步等渲染线程释放 EGL 并在线程内 `quitSafely`（避免死线程 Choreographer 崩溃）。手势：拖动旋转、双指捏合缩放 0.7~2.0、双击回调。
-- **SkinRenderer**：相机 fov=50、距离公式 `4.5 + 16.5/tan(fov/2)/0.9/scale`（clamp 10~256）；皮肤纹理经 `NormalizedSkin` 归一化后在 UI 线程准备、`@Volatile pending*` 字段交渲染线程下一帧消费；片元 `alpha<0.1 discard`、预乘 alpha 混合；体素层用环境光 0.70+漫反射 0.42 简易光照（shader 内 `uLightMix`）。
-- **GltfModel**：资产来自 Modrinth App（GPL-3.0），仅支持内嵌 base64 buffer、FLOAT accessor；刚体节点层级（无蒙皮），单位 1/16 MC 像素→×16；烘焙 clip LINEAR 插值（平移+四元数 slerp），无通道节点保持 rest；`UPPER_BODY_LIFT=0.75px` 上身抬高防腰部共面接缝闪烁（注释解释了为何不能取小：待机动画躯干下沉 0.64px 会重新贴面）；`centerModel()` 按世界包围盒重居中；绘制两遍：体素立方体（写深度）→ 零厚度面片（关深度写、GL_LESS，呈现半透明像素）。
-- **GltfPlayerModel**：classic/slim 各约 131KB 同时加载切换零成本；待机 8~15 秒随机插播 idle_sub_* 变体一轮（用 `elapsed >= duration` 检测循环回绕）；开关状态两实例同步。
-- **SolidSkinLayer**：复刻 3D Skin Layers / Axolotl 的 SolidPixelWrapper——每个 alpha=255 像素生成六面贴图立方体、相邻面剔除、epsilon 重叠消缝、UV 内缩 1/4096 防渗色、头 1.05/四肢 1.02 缩放校正；半透明像素不体素化（避免重叠立方体二次混合成条纹）。
-- **SkinTextureLoader**：注释记录了重写动机——旧 fakefx ObjectBinding 链跨三线程回调存在覆盖竞态导致概率性停在默认皮肤；现用代际号（generation）+ 主线程回调 + `account.textures` 失效监听。
-- **SkinAnimations / AnimationDialog**：动画注册表（idle + 3 变体）、`restoreSkinSettings/saveSkinSettings` 扩展函数接 DataStore；弹窗含 3D 层开关与分离开关。
-- **Quat**：单精度四元数（w,x,y,z），GLTF (x,y,z,w) 顺序转换注意点写在注释里。
+- **SkinViewer**：替代旧 GLSurfaceView，`setOpaque(false)` 参与视图透明合成；Choreographer vsync 驱动帧循环，**60fps 上限**（帧间隔 16ms，高刷屏跳帧）；`onSurfaceTextureDestroyed` 时 UI 线程 `CountDownLatch` 同步等渲染线程释放 EGL 并在线程内 `quitSafely`。手势：单指拖动旋转、双指捏合缩放 0.7~2.0、单击压扁（带音效）、点按/松手回正、双指点击弹设置弹窗（d4d82bea 改双指触发 + 引导 + 音效）。
+- **SkinRenderer**：相机 fov=50、缩略 0.9、距离 `4.5 + 16.5/tan(fov/2)/zoom/scale`（clamp 10~256）；皮肤/披风纹理 `GLUtils.texImage2D` 上传（预乘 alpha，GL_ONE/GL_ONE_MINUS_SRC_ALPHA），片元 `alpha<0.1 discard`；`@Volatile pending*` 字段交渲染线程下一帧消费；体素层环境光 0.70 + 漫反射 0.42。
+- **PlayerModel / BoxMesh**：几何尺寸与 UV 尺寸分离（第二层盒几何放大、UV 仍按原始部件）；类盒式 UV 偏移公式与 skinview3d `setUVs` 一致；`setSlim` 切换手臂宽 3/4（第二层 ±0.5）并内移 pivot 保持贴体；`resetJoints` 切换动画时重置姿态；`rebuildSolidLayers` 按皮肤 alpha 重建体素层。
+- **SolidSkinLayer**：复刻 3D Skin Layers / Axolotl 的 SolidPixelWrapper——alpha=255 像素生成六面贴图立方体、相邻面剔除、epsilon 重叠消缝、UV 内缩 1/4096 防渗色、头 1.05/四肢 1.02 缩放校正；半透明像素不体素化。
+- **PlayerAnimation 子类（11 个）**：Idle/Walking/Running/HandsUpRunning/HandsUpJumping/Flying/Swim/Crouch/Wave/Hit/SpinJump；`SkinAnimations` 注册表 `idle` + 10 项（idOf/byId 对未知 id 回退 walking）。
+- **SkinTextureLoader**：注释记录重写动机——旧 fakefx ObjectBinding 链跨三线程回调存在覆盖竞态导致概率性停在默认皮肤；现用代际号 + 主线程回调 + `account.textures` 失效监听。
+- **SkinAnimations / AnimationDialog / SkinTapSound**：动画注册表与设置弹窗（顶部 3D 皮肤层 + 点击音效两个开关，下方动画列表）；`restoreSkinSettings/saveSkinSettings` 扩展函数接 DataStore；`SkinTapSound` 用 SoundPool 播放点击短音效（开关存 `skinAnimation.tapSoundEnabled`）。
+- （已删除）早期版本的 `GltfModel`/`GltfPlayerModel`/`Quat` 与 GLTF 资产、`UPPER_BODY_LIFT` 在 d4d82bea 一并移除，现为纯代码模型。
 
 ## 6. flite — TTS 旁述
 
@@ -84,15 +76,15 @@
 - **view/**：`GuideOverlayView`（功能引导全屏遮罩：软件层 CLEAR 挖圆角洞+呼吸描边+气泡卡片，洞位置动画扩散/滑动/收缩）、`WaveProgressView`（M3 风格连续波浪进度线，振幅沿 x 连续过渡，负进度为不确定态；下载面板开关）、`SwipeMenuLayout` + `RecyclerView.closeSwipeMenuOnOutsideTouch` 扩展（左滑菜单：菜单层垫底、速度吸附、打开时点内容只关菜单、水平拖动 requestDisallowIntercept；这是"右菜单/favorite 列表滑动菜单"的核心容器）、`DownloadSlidePanel/DownloadListAdapter`、`DraggableTextView`（可拖动保存位置的悬浮文本，SharedPreferences 按 saveKey 存储）、`CursorView`（游戏内鼠标光标，offsetX/Y 做 dp 偏移修正）。
 - **widget/**：`FCLAppBarLayout`（autoTint 主题跟随）。注：FCLSpinner/FCLMenuView 实际位于 `fcllibrary`（组件库层），com.mio 只调用不定义；FCLTabLayout 亦在 fcllibrary。
 
-## 10. cache / minecraft / promo / dialog / JavaManager
+## 10. cache / minecraft / dialog / JavaManager（本 fork 已无 promo）
 
 - **`cache/VersionCache`**：版本列表会话级快照（组件摘要、整合包 tag、图标 ConstantState、Mod 数、真实版本号），`parallel()` 流计算，按 Profile 实例缓存；版本列表页与 VersionSwitchPopup 共享；图标每次 `newDrawable()` 防 bounds 污染；Mod 数用 `Files.list().use()` 防 fd 泄漏。
 - **minecraft/**：`ModChecker` 按 modId 黑名单/条件检查（physicsmod 查 zip 内 ELF 架构、mcef/valkyrienskies/replaymod(需 FFmpeg 插件)/axiom(需 NativeLib 插件)/sodium+GL4ES≥1.17 拒绝等）；`ResourcePack`（解析 pack.mcmeta/图标/格式范围，读写 options.txt 时**同步维护 incompatibleResourcePacks** 等价游戏内"仍然使用"；GameOption.set(List) 不带引号的坑有注释）；`ShaderPack`（shaders/ 目录有效性）。
-- **`promo/QuarkPromo`**：启动前推广拦截，仅中国大陆中文用户；保底概率 0.6% 起、80 次起每次 +10% 封顶 90%、90 次必弹；链接未就绪时保留触发（pendingPopup）下次兑现；`updateNetdiskUrl` 由 UpdateChecker 回填。
+- **（本 fork 删除）`promo/QuarkPromo`**：夸克网盘启动推广弹窗已整体移除（提交 `17389130`），`LaunchCountSetting` 数据类与 quark_promo_* 字符串一并删除；`RemoteVersion.netdiskUrl` 保留，仅 UpdateDialog 下载失败时兜底。
 - **`dialog/ItemSelectionDialog`**：单项选择对话框，宽度按最长条目实测自适应（320~560dp）、高度用"空白根测量+行高累加"精确 WRAP_CONTENT 不裁按钮。
 - **`JavaManager`**（包根）：Java 运行时管理，扫描 `JAVA_PATH` 下含 `release` 文件的目录读 JAVA_VERSION；"Auto"兜底；`getSuitableJavaVersion` 找精确或下一个更高 major。
 
-## 11. util（15 文件）
+## 11. util（16 文件）
 
 `AndroidUtil`（378 行最大杂烩：ELF 架构读取——so 文件/zip 内条目两种、checkElfIsAndroid 检查动态链接是否安卓风格、内存信息、剪贴板、openLink 降级复制、getLocalizedText 按 getIdentifier 反查、hasStringId 带 ConcurrentHashMap 缓存、isAdrenoGPU 经 EGL 探测、ViewPager2 禁滚轮、下载引用计数 WakeLock/WifiLock）；`AnimUtil`（属性动画工厂）；`DialogUtil`（showErrorDialog/showItemSelectionDialog 等快捷）；`DisplayUtil`（真实屏幕尺寸+刘海计算，非全屏时扣 notch）；`GuideUtil`（GuideTag sealed interface 类名即持久化 id，DataStore 去重已展示）；`ImageUtil`（Glide 背景加载）；`LauncherUtil`（自定义启动器名模板 `${launcher_version}` 替换）；`LayoutConverter`（见上）；`LoginProgress`（微软登录阶段文案+主线程回调绑定）；`MathUtil`（中文万/亿 vs 英文 K/M/B 数字缩写）；`ParseUtil.java`（Oracle JDK 源码节选，URL 编码路径校验）；`PerfUtil`（Looper setMessageLogging 主线程卡顿检测，>300ms 打印+栈采样）；`PixelIcon`（≤128px 像素图最近邻插值保持锐利，ConstantState 缓存+每次新实例）；`SourceBadgeStyle`（CurseForge/Modrinth 徽标主题色配色）；`SystemDns`（读当前网络真实 DNS，供 Terracotta 联机用）。
 
@@ -112,6 +104,6 @@
 5. **controlconverter 的 Python 语义复刻**非常谨慎（银行家舍入、repr 格式、dict 保序、true==1 比较，注释带编号），存在跨实现对拍（deterministic 模式）。
 6. **硬编码中文**：CcGeometry 内置菜单词表（"聊天""社交"）、CcEvents 的"聊天"分组特判（按 T 键抑制聊天层切换）依赖中文布局名。
 7. **GltfModel 上身抬高 0.75px** 与 ZL 死区/锁定阈值单位换算（ZL 0–1 vs FCL ×100）这类魔法数字都有详细因果注释。
-8. **QuarkPromo** 是商业化推广逻辑与启动流程的耦合点（interceptLaunch 挂在启动前），非大陆用户直接放行。
+8. （本 fork）**QuarkPromo 已删除**，启动流程不再有推广拦截；`VulkanCheckManager.needsVulkanShim` 成为 vkshim 开关（divisor 合成 / fillModeNonSolid 模拟）。
 9. `PerfUtil.install()` 一旦安装会全局打日志（属调试工具，是否常开需查调用方）。
-10. `LaunchCountSetting` 注释默认值与 `SkinAnimations.DEFAULT_ID`（"idle"）不一致——实际以注册表 validId 回退兜底，无功能问题但易混淆。
+10. （本 fork 已删 `LaunchCountSetting`）`SkinAnimations.byId` / `idOf` 对未知 id 回退 walking。

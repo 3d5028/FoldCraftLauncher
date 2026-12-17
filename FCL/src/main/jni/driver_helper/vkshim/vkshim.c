@@ -17,6 +17,14 @@
 //   3. vkCreateGraphicsPipelines 把非 VK_POLYGON_MODE_FILL 的管线降级为 FILL：
 //      线框语义让位于可运行性（与 VulkanFix-Renderer 的 fill_mode_non_solid 模块同策略）。
 //   能力探测针对每个物理设备独立进行，原生支持则全链路直通。
+// 三、驱动缺失 VK_KHR_push_descriptor（Mali blob 常缺，与 divisor 同批补齐）：
+//   1. vkEnumerateDeviceExtensionProperties 补报该扩展名；
+//   2. vkCreateDevice / vkCreateGraphicsPipelines / vkCreateComputePipelines /
+//      vkCreateDescriptorSetLayout / vkCreatePipelineLayout 剥除 push 标志与扩展名，
+//      管线布局登记进跟踪表（vkDestroyPipelineLayout 时回收）；
+//   3. vkCmdPushDescriptorSetKHR 以影子描述符集模拟：每次 push 独立分配一份集合、
+//      写入后立即 vkCmdBindDescriptorSets，按 vkQueueSubmit 推进的代际批量回收。
+//   可用环境变量：VKSHIM_PUSH_EMU=0 关闭模拟，VKSHIM_PUSH_KEEP=<n> 调保留窗口。
 
 #include <vulkan/vulkan.h>
 
@@ -578,6 +586,8 @@ static bool device_fns_emulated(VkDevice device) {
 //
 // 实测（Mali-G715）约 83 个集合/代（live/keep ≈ 2.6），故 32 代约 2600 个，
 // 表上限 65536 与池 maxSets=131072 都有充裕余量。
+// 【2026-12-17 实测（MC 26.3 挂机 + 旁观穿墙 ~33 分钟，51200 次提交）】
+// live 均值约 2100、峰值 3085（< PUSH_SHADOW_SOFT_CAP 4096），批处理回收后回落 30~45%。
 // 曾评估提到 128，但那是基于「模拟本不该启用」的错误前提；
 // Mali blob 确实缺 push_descriptor，模拟必须存在，此时放大窗口只会抬高内存与回收成本。
 #define PUSH_SHADOW_EPOCH_KEEP 32
@@ -619,7 +629,6 @@ static bool g_push_submit_hook_logged;
 // 运行时可调参数（读环境变量，惰性初始化，首次使用时求值）
 //   VKSHIM_PUSH_EMU=0     完全关闭 push descriptor 模拟（走应用自身 fallback）
 //   VKSHIM_PUSH_KEEP=<n>  保留代际窗口（默认 PUSH_SHADOW_EPOCH_KEEP）
-//   VKSHIM_TRACE_PUSH=1   逐次 push / 回收的详细日志
 static uint32_t g_push_keep = PUSH_SHADOW_EPOCH_KEEP;
 // 用 pthread_once 保证只初始化一次：推送路径可能在多个提交线程上并发进入，
 // 早期的 "if (flag) return; flag = true;" 写法存在数据竞争（未定义行为）。
@@ -723,6 +732,7 @@ static VkDescriptorPool push_pool_for_device_locked(VkDevice device) {
 // 波动（32~64 代 ≈ 1900~3800 个），取 4096 作为上限，仍远低于表上限
 // 65536 与池 maxSets=131072。旧值 2048 是按「每代 146」的旧数据定的，
 // 在批处理窗口未满时就会触发窗口减半。
+// 2026-12-17 实测（MC 26.3，51200 次提交）live 均值约 2100、峰值 3085，未触上限。
 #define PUSH_SHADOW_SOFT_CAP 4096
 
 // 释放 epoch <= keep_epoch 的影子集合，把空间还回池（调用方持 g_push_lock）
@@ -1443,7 +1453,7 @@ static void shim_cmd_push_descriptor_set(VkCommandBuffer commandBuffer, VkPipeli
 //
 // 回收采用「按代际批处理」：push_shadow_reclaim_locked 的代价有两部分——
 // 扫过过期前缀 + memmove 整个剩余表（O(live)），以及一次 vkFreeDescriptorSets。
-// 旧的高水位门控按集合数判定，阈值 keep*1.5=48 远小于实测 live（600~2000），
+// 旧的高水位门控按集合数判定，阈值 keep*1.5=48 远小于实测 live（均值 ~2100），
 // 条件实际恒真，等于每次 submit 都整表 memmove 并逐代 free。
 // 改为每累积 keep/4 代才回收一次：memmove/free 频率降 8 倍，
 // live 上界从 keep+1 代放宽到 keep + keep/4 代，仍在 1.5×keep 高水位内。
