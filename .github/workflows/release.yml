@@ -1,38 +1,105 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "*"
+  workflow_run:
+    workflows:
+      - Build
+    types:
+      - completed
+
+permissions:
+  contents: write
+  actions: read
 
 jobs:
-  build:
-    uses: ./.github/workflows/build.yml
-    secrets: inherit
-
   release:
-    needs: build
+    # 只在成功的非 PR 构建后发布；PR 构建只做校验，不产出 release
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Download apks
+      - name: Compose tag and notes
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_MESSAGE: ${{ github.event.workflow_run.head_commit.message }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          VERSION=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' FCL/build.gradle.kts | head -1)
+          if [ -z "$VERSION" ]; then VERSION=build; fi
+          SHORT_SHA=$(printf '%s' "$HEAD_SHA" | cut -c1-8)
+
+          # 判别正式版：head_branch 若不是仓库分支名，则本次是被 tag 触发的构建。
+          # 用分支列表比对（分支通常只有个位数），比按 tag 名拼 API 路径更稳（tag 名可能含 / 。
+          if gh api "repos/$GITHUB_REPOSITORY/branches" --paginate --jq '.[].name' | grep -Fxq "$HEAD_BRANCH"; then
+            IS_TAG=false
+            TAG="${VERSION}-${SHORT_SHA}"
+            PRERELEASE=true
+            KIND="预发布版"
+          else
+            IS_TAG=true
+            TAG="$HEAD_BRANCH"
+            PRERELEASE=false
+            KIND="正式版"
+          fi
+
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists, skip to avoid overwrite."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          SUBJECT=$(printf '%s' "$HEAD_MESSAGE" | head -n 1)
+          {
+            echo "## ${SUBJECT}"
+            echo ""
+            echo "- **类型**: ${KIND}"
+            echo "- **来源**: \`${HEAD_BRANCH}\`"
+            echo "- **提交**: \`${HEAD_SHA}\`"
+            echo "- **CI**: ${RUN_URL}"
+            echo "- **构建时间**: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo ""
+            echo "### 包名与安装"
+            echo ""
+            echo '| 版本 | 包名 | 说明 |'
+            echo '|---|---|---|'
+            echo '| 正式版 | `com.tungsten.fcl.fork` | 打 tag 触发构建 |'
+            echo '| 预发布版 | `com.tungsten.fcl.fork.debug` | 分支构建 |'
+            echo '| 官方版 | `com.tungsten.fcl` | 与本 fork 互不干扰 |'
+            echo ""
+            echo "- 三者**可以共存**，不会互相覆盖。"
+            echo "- 本 fork 使用独立签名证书，不能覆盖安装官方版，官方版也不能覆盖本 fork。"
+            echo ""
+            echo "> ⚠️ CI 自动发布的构建产物（AI 辅助研究用途），仅供研究学习，使用风险自担。"
+          } > NOTES.md
+
+      - name: Download artifacts
+        if: steps.meta.outputs.exists == 'false'
         uses: actions/download-artifact@v6
         with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           path: apks
 
-      - name: Extract changelog for current version
-        run: |
-          awk -v tag="$GITHUB_REF_NAME" '
-            $0 ~ "^## \\[" tag "\\]" { found = 1; next }
-            found && $0 ~ "^## \\[" { exit }
-            found { print }
-          ' CHANGELOG.md > RELEASE_BODY.md
-
-      - name: Release
+      - name: Create release
+        if: steps.meta.outputs.exists == 'false'
         uses: softprops/action-gh-release@v3
         with:
-          token: ${{ secrets.TOKEN }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.event.workflow_run.head_sha }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          body_path: NOTES.md
           files: apks/**/*.apk
-          body_path: RELEASE_BODY.md
+          fail_on_unmatched_files: true
