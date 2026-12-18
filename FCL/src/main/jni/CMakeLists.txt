@@ -6,6 +6,13 @@ project("fcl")
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 11)
 
+# debuggable 变体（fordebug）AGP 固定以 CMAKE_BUILD_TYPE=Debug 构建 native，默认只有 -g -O0。
+# 本 fork 的手写 native 代码在每帧热路径上（vkshim 的影子集合 push/回收、egl_bridge 的
+# FPS 计数与上下文桥、input_bridge、SDL/exit 钩子等），-O0 下参数会逐条落栈再读回，
+# 实测反汇编 libvkshim.so 的 shim_queue_submit 即为此形态。仅对 Debug 配置补 -O3，
+# Release 配置本就带优化（不受该生成器表达式影响），不改变任何运行时行为。
+add_compile_options($<$<CONFIG:Debug>:-O3>)
+
 # 查找ByteHook库
 find_package(bytehook REQUIRED CONFIG)
 

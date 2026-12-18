@@ -25,6 +25,8 @@
 //   3. vkCmdPushDescriptorSetKHR 以影子描述符集模拟：每次 push 独立分配一份集合、
 //      写入后立即 vkCmdBindDescriptorSets，按 vkQueueSubmit 推进的代际批量回收。
 //   可用环境变量：VKSHIM_PUSH_EMU=0 关闭模拟，VKSHIM_PUSH_KEEP=<n> 调保留窗口。
+// 编译：fordebug（debuggable）变体由 CMakeLists 对 Debug 配置显式 -O3
+// （AGP 默认 Debug 为 -O0，本文件在每帧提交路径上被高频调用）。
 
 #include <vulkan/vulkan.h>
 

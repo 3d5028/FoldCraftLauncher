@@ -12,7 +12,7 @@
 
 **mergeAssets doLast**：LWJGL/JNA natives 以 assets 形式打包在 aar 中（不走 abiFilters），构建后在 mergeAssets 尾部按 arch 递归删除 `app_runtime/lwjgl/<版本>/natives/<其他abi>` 与 `app_runtime/jna/<版本>/natives/<其他abi>`；LWJGL 版本列表从 `libs/lwjgl-*-natives-release.aar` 文件名正则推导。
 
-**其他**：externalNativeBuild 指向 `src/main/jni/CMakeLists.txt`（STL=c++_shared，prefab 引 bytehook）；手动注册 `checkstyle` 任务（toolVersion 10.12.5，maxErrors/maxWarnings=0，只查 `src/main/java` 的 Java）；`updateMap` 任务将版本号/日期回写根目录 `version_map.json`；ksp 导出 Room schema 到 `schemas`；packaging 开启 legacy jniLibs 压缩并对 `libbytehook.so` pickFirst。
+**其他**：externalNativeBuild 指向 `src/main/jni/CMakeLists.txt`（STL=c++_shared，prefab 引 bytehook；**本 fork 在 CMakeLists 顶部追加 `add_compile_options($<$<CONFIG:Debug>:-O3>)`**：`fordebug` 变体是 debuggable buildType，AGP 固定传 `CMAKE_BUILD_TYPE=Debug`，默认只有 `-g`/`-O0`，vkshim 等每帧热路径 native 会退化成参数落栈再读回的代码，仅对 Debug 配置补 -O3，Release 本就有优化不受影响）；手动注册 `checkstyle` 任务（toolVersion 10.12.5，maxErrors/maxWarnings=0，只查 `src/main/java` 的 Java）；`updateMap` 任务将版本号/日期回写根目录 `version_map.json`；ksp 导出 Room schema 到 `schemas`；packaging 开启 legacy jniLibs 压缩并对 `libbytehook.so` pickFirst。
 
 ## 二、Manifest 组件清单
 
