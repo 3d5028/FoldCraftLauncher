@@ -7,6 +7,7 @@ import android.widget.Toast
 import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.mio.data.Renderer
 import com.mio.device.VulkanCheckManager
 import com.mio.manager.RendererManager
 import com.mio.plugin.DriverPlugin.driverList
@@ -269,6 +270,36 @@ class VersionSettingPage(
         }
     }
 
+    /**
+     * 切到 OpenGL 后端后的联动提示：当前生效渲染器仍是默认的 Krypton Wrapper（NGGL4ES）时，
+     * 建议一并切换为内置 MobileGlues。MC 26.2+ 下 Krypton Wrapper 与 Sodium 等模组组合会崩溃，
+     * 仅切后端不改渲染器并不能避开该问题。
+     */
+    private fun suggestMobileGluesForOpenGl() {
+        val currentProfile = getSelectedProfile()
+        val vid = versionId
+        // 仅特定版本页需要看该版本的渲染器覆盖；全局页修改的是全局设置
+        val override = if (!globalSetting && vid != null) {
+            currentProfile.getEffectiveRendererOverride(vid)
+        } else null
+        val effectiveRenderer = override ?: lastVersionSetting.renderer
+        if (effectiveRenderer != Renderer.ID_NGGL4ES) return
+        val builder = FCLAlertDialog.Builder(context)
+        builder.setAlertLevel(FCLAlertDialog.AlertLevel.INFO)
+        builder.setMessage(context.getString(R.string.message_switch_renderer_opengl_tip))
+        builder.setPositiveButton(context.getString(R.string.renderer_switch_mobileglues)) {
+            if (override != null && vid != null) {
+                // 覆盖优先于版本/全局设置：当前生效的覆盖正是 Krypton Wrapper，需更新覆盖而非只改设置
+                currentProfile.setRendererOverride(vid, Renderer.ID_MOBILEGLUES)
+            } else {
+                lastVersionSetting.renderer = Renderer.ID_MOBILEGLUES
+            }
+            adapter.refreshRow(VersionSettingTag.EDIT_RENDERER)
+        }
+        builder.setNegativeButton { }
+        builder.create().show()
+    }
+
     private fun onExploreIcon() {
         if (versionId == null) return
 
@@ -361,6 +392,9 @@ class VersionSettingPage(
                 ) { _, backendName: String ->
                     lastVersionSetting.graphicsBackend = backendName
                     adapter.refreshRow(VersionSettingTag.EDIT_BACKEND)
+                    if (backendName == "opengl") {
+                        suggestMobileGluesForOpenGl()
+                    }
                 }
             }
 

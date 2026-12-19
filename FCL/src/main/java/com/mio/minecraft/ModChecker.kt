@@ -120,17 +120,30 @@ class ModChecker(val context: Context, val version: String) {
                 }
 
                 "sodium", "embeddium" -> {
-                    if (version.isNotEmpty() && bridge.renderer == RendererManager.RENDERER_GL4ES.name && GameVersionNumber.compare(
-                            version,
-                            "1.17"
-                        ) >= 0
-                    ) {
-                        throw ModCheckException(
-                            context.getString(
-                                R.string.mod_check_sodium,
-                                mod.file.toFile().name
+                    if (version.isNotEmpty()) {
+                        // GL4ES 自 1.17 起不支持 Sodium/Embeddium
+                        if (bridge.renderer == RendererManager.RENDERER_GL4ES.name &&
+                            GameVersionNumber.compare(version, "1.17") >= 0
+                        ) {
+                            throw ModCheckException(
+                                context.getString(
+                                    R.string.mod_check_sodium,
+                                    mod.file.toFile().name
+                                )
                             )
-                        )
+                        }
+                        // 26.2+ 实测 Krypton Wrapper（NGGL4ES）下 Sodium 0.9.4 进世界时着色器编译失败并 SIGSEGV，
+                        // 同环境换内置 MobileGlues 正常
+                        if (bridge.renderer == RendererManager.RENDERER_NGGL4ES.name &&
+                            GameVersionNumber.compare(version, "26.2") >= 0
+                        ) {
+                            throw ModCheckException(
+                                context.getString(
+                                    R.string.mod_check_sodium_krypton,
+                                    mod.file.toFile().name
+                                )
+                            )
+                        }
                     }
                 }
 

@@ -33,6 +33,7 @@ import androidx.core.view.isVisible
 import androidx.core.view.postDelayed
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
+import com.mio.data.Renderer
 import com.mio.device.VulkanCapabilities
 import com.mio.device.VulkanCheckManager
 import com.mio.device.VulkanEnsureResult
@@ -1008,7 +1009,7 @@ class MainActivity : FCLActivity(), OnSelectListener, View.OnClickListener {
         }
     }
 
-    /** 缓存判定不支持时沿用已缓存结论警告，不再重复检测；可改用 OpenGL 后端启动 */
+    /** 缓存判定不支持时沿用已缓存结论警告，不再重复检测；可改用 OpenGL 后端 + MobileGlues 一键启动 */
     private fun warnVulkanUnsupported(profile: Profile, versionId: String?) {
         val builder = FCLAlertDialog.Builder(this)
         builder.setAlertLevel(FCLAlertDialog.AlertLevel.ALERT)
@@ -1016,8 +1017,28 @@ class MainActivity : FCLActivity(), OnSelectListener, View.OnClickListener {
         builder.setPositiveButton(getString(R.string.vulkan_check_launch_continue)) {
             doLaunchVersion(profile, versionId)
         }
+        builder.setNeutralButton(getString(R.string.vulkan_check_switch_opengl)) {
+            switchToOpenGlAndLaunch(profile, versionId)
+        }
         builder.setNegativeButton { }
         builder.create().show()
+    }
+
+    /**
+     * 一键切换到 OpenGL 后端 + 内置 MobileGlues 渲染器并立即启动（老设备 / 无 Vulkan 1.2 机型推荐路线）：
+     * 1. graphicsBackend 写入当前生效的版本设置（usesGlobal=true 时即全局设置，与设置页手动修改一致）；
+     * 2. 仅当当前生效渲染器不是 MobileGlues 时写版本级渲染器覆盖（覆盖优先级高于版本/全局设置），
+     *    避免默认 Krypton Wrapper 在 MC 26.2+ 与 Sodium 等模组组合下崩溃。
+     */
+    private fun switchToOpenGlAndLaunch(profile: Profile, versionId: String?) {
+        val launchId = versionId ?: Profiles.getSelectedVersion() ?: return
+        val setting = profile.getVersionSetting(launchId)
+        setting.graphicsBackend = "opengl"
+        val effectiveRenderer = profile.getEffectiveRendererOverride(launchId) ?: setting.renderer
+        if (effectiveRenderer != Renderer.ID_MOBILEGLUES) {
+            profile.setRendererOverride(launchId, Renderer.ID_MOBILEGLUES)
+        }
+        doLaunchVersion(profile, versionId)
     }
 
     /** 无有效检测结果时询问用户是否立即检测；取消则不检测直接启动 */
@@ -1054,9 +1075,17 @@ class MainActivity : FCLActivity(), OnSelectListener, View.OnClickListener {
         // 对话框展示实际生效的驱动：请求自定义驱动但加载失败回落系统加载器时显示系统驱动
         val usedCustomDriver = capabilities?.usedCustomDriver == true
         val driverName = if (usedCustomDriver) driver?.driver else null
-        VulkanCheckDialog(this, capabilities, usedCustomDriver, driverName) {
-            decideVulkanLaunch(gameVersion, capabilities, profile, versionId)
-        }.show()
+        // 当前版本不支持（或检测失败）时，结果对话框同时提供「改用 OpenGL」一键切换并启动
+        val support = capabilities?.supportFor(normalizeMcVersion(gameVersion))
+        VulkanCheckDialog(
+            this,
+            capabilities,
+            usedCustomDriver,
+            driverName,
+            onConfirm = { decideVulkanLaunch(gameVersion, capabilities, profile, versionId) },
+            onSwitchOpenGl = { switchToOpenGlAndLaunch(profile, versionId) },
+            showOpenGlAlternative = support?.isSupported != true
+        ).show()
     }
 
     /** 检测后不满足依赖时警告缺失项，仍允许用户继续启动 */
@@ -1085,6 +1114,9 @@ class MainActivity : FCLActivity(), OnSelectListener, View.OnClickListener {
         builder.setMessage(message)
         builder.setPositiveButton(getString(R.string.vulkan_check_launch_continue)) {
             doLaunchVersion(profile, versionId)
+        }
+        builder.setNeutralButton(getString(R.string.vulkan_check_switch_opengl)) {
+            switchToOpenGlAndLaunch(profile, versionId)
         }
         builder.setNegativeButton { }
         builder.create().show()

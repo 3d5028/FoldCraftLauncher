@@ -29,12 +29,27 @@
 
     </ScrollView>
 
-    <com.tungsten.fcllibrary.component.view.FCLButton
-        android:id="@+id/confirm"
-        android:layout_width="wrap_content"
+    <LinearLayout
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="end"
         android:layout_marginTop="12dp"
-        android:text="@string/dialog_positive" />
+        android:gravity="end"
+        android:orientation="horizontal">
+
+        <com.tungsten.fcllibrary.component.view.FCLButton
+            android:id="@+id/switch_opengl"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/vulkan_check_switch_opengl"
+            android:visibility="gone" />
+
+        <com.tungsten.fcllibrary.component.view.FCLButton
+            android:id="@+id/confirm"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text="@string/dialog_positive" />
+
+    </LinearLayout>
 
 </LinearLayout>

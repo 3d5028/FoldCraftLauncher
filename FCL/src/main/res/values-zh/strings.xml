@@ -1419,10 +1419,11 @@
     <string name="vulkan_check_dep_required">必需：%s</string>
     <string name="vulkan_check_dep_optional">可选：%s</string>
     <string name="vulkan_check_launch_tip">该版本带有 Vulkan 渲染后端，是否立即检测设备支持情况？</string>
-    <string name="vulkan_check_launch_warning">设备不完全满足该版本的 Vulkan 要求，游戏内 Vulkan 渲染可能无法使用：\n%s\n\n可在版本设置中将图形后端切换为 OpenGL，改用内置的 MobileGlues 渲染器启动。</string>
-    <string name="vulkan_check_launch_warning_cached">设备不满足该版本的 Vulkan 要求，游戏内 Vulkan 渲染可能无法使用。可在版本设置中将图形后端切换为 OpenGL，改用内置的 MobileGlues 渲染器启动。</string>
-    <string name="vulkan_check_gl_alternative">可在版本设置中将图形后端切换为 OpenGL，改用内置的 MobileGlues 渲染器启动。</string>
+    <string name="vulkan_check_launch_warning">设备不完全满足该版本的 Vulkan 要求，游戏内 Vulkan 渲染可能无法使用：\n%s\n\n点击下方「改用 OpenGL」可一键切换为 OpenGL 后端 + 内置 MobileGlues 渲染器并立即启动；也可在版本设置中手动切换这两项。</string>
+    <string name="vulkan_check_launch_warning_cached">设备不满足该版本的 Vulkan 要求，游戏内 Vulkan 渲染可能无法使用。\n\n点击下方「改用 OpenGL」可一键切换为 OpenGL 后端 + 内置 MobileGlues 渲染器并立即启动；也可在版本设置中手动切换这两项。</string>
+    <string name="vulkan_check_gl_alternative">可在版本设置中将图形后端切换为 OpenGL，并将渲染器切换为内置的 MobileGlues 后启动。</string>
     <string name="vulkan_check_launch_continue">仍要启动</string>
+    <string name="vulkan_check_switch_opengl">改用 OpenGL</string>
     <string name="wiki_game">https://zh.minecraft.wiki/w/Special:Search?search=%s&amp;variant=zh-cn</string>
     <string name="wiki_game_search">Java版%s</string>
     <string name="installed">已安装</string>
@@ -1440,6 +1441,7 @@
     <string name="mod_check_borderlesswindow">无边框全屏 (%s) 不适用于安卓。它会使游戏在启动阶段崩溃。</string>
     <string name="mod_check_axiom">当前使用的Axiom模组（%s）未经修补，启动后将会崩溃。</string>
     <string name="mod_check_sodium">当前使用的GL4ES渲染器可能无法运行模组Sodium/Embeddium（%s），继续启动可能会导致游戏崩溃，建议下载并使用MobileGlues渲染器（https://github.com/MobileGL-Dev/MobileGlues-release/releases）。</string>
+    <string name="mod_check_sodium_krypton">当前使用的 Krypton Wrapper 渲染器在 MC 26.2+ 上与模组 Sodium/Embeddium（%s）不兼容，继续启动可能会导致游戏崩溃，建议将渲染器切换为内置的 MobileGlues。</string>
     <string name="mod_check_flashback">Flashback模组（%s）无法在安卓上运行。</string>
     <string name="mod_check_ixeris">Ixeris模组（%s）无法在FCL上正常运行。</string>
     <string name="internal">内置的</string>
@@ -1464,6 +1466,8 @@
     <string name="renderer_clear_override">清除覆盖</string>
     <string name="renderer_update_override">更新覆盖</string>
     <string name="renderer_keep_override">保留覆盖</string>
+    <string name="renderer_switch_mobileglues">切换为 MobileGlues</string>
+    <string name="message_switch_renderer_opengl_tip">使用 OpenGL 后端时，默认的 Krypton Wrapper 渲染器在部分新版模组（如 Sodium）下可能崩溃。是否将渲染器一并切换为内置的 MobileGlues？</string>
     <string name="message_warn_renderer_override_shadow">版本 %1$s 已设置独立渲染器覆盖（当前生效：%2$s），刚才选择的渲染器不会应用到该版本。</string>
     <string name="message_select_url">请选择一个链接进行下载（将会跳转至浏览器）</string>
     <string name="supported_mc_version">支持的MC版本：</string>
