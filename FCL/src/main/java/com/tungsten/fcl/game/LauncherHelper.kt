@@ -365,7 +365,9 @@ class LauncherHelper(
         scannedMods: List<LocalModFile>?,
     ) {
         checkPathValid(repository)
-        val renderer = RendererManager.getRenderer(setting.renderer)
+        // 与 FCLGameRepository.getLaunchOptions 保持一致：每版本渲染器覆盖优先于版本/全局设置中的渲染器
+        val effectiveRendererId = profile.getEffectiveRendererOverride(selectedVersion) ?: setting.renderer
+        val renderer = RendererManager.getRenderer(effectiveRendererId)
         fclBridge.renderer = renderer.name
         val gameVersion = repository.getGameVersion(selectedVersion).orElse("")
         checkRenderer(renderer, gameVersion, scannedMods)
