@@ -1,3 +1,30 @@
+> [!WARNING]
+> **这是 [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher) 的非官方第三方修改版（fork）**，与 FCL-Team 无隶属、合作或授权关系，也不代表官方立场。构建产物按「现状」提供，**使用风险自担**。
+
+### 本 fork 说明
+
+- **改动在哪**：全部位于 [`adapt/mali-vulkan-shim`](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim) 分支（随上游同步更新）；`main` 镜像上游，只额外携带 fork 的 CI 工作流。
+- **主要改动**
+  - 为天玑 9200+（Mali-G715-Immortalis）补齐 Vulkan 驱动缺失的 `push_descriptor` 与 descriptor `divisor`（`vkshim.c`，自 [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399) 起一组提交）：影子描述符集按提交代际批量回收与 push 热路径单锁快路（[`d291bb59`](https://github.com/3d5028/FoldCraftLauncher/commit/d291bb59)）；修复游戏写 `options.txt` 的半截快照被采纳；预发布（fordebug）构建的 native 代码以 `-O3` 编译；
+  - 移除启动时的夸克网盘推广弹窗——[`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130)。
+- **包名与签名**：正式版 `com.tungsten.fcl.fork`，预发布版 `com.tungsten.fcl.fork.debug`，均可与官方版 `com.tungsten.fcl` 共存；本 fork 使用独立签名证书（私钥仅存 CI secrets，不入库），不能与官方版互相覆盖安装。
+- **CI**：分支构建成功自动发布 `1.3.5.x-<短提交哈希>` 预发布构建；打 tag 构建发布正式版（均含 APK）。
+- **问题反馈**：fork 改动导致的问题请提[本仓库 issues](https://github.com/3d5028/FoldCraftLauncher/issues)，官方原版功能的问题请提[上游仓库](https://github.com/FCL-Team/FoldCraftLauncher/issues)，请勿把 fork 的问题提给官方。
+
+<details>
+<summary>更多声明：无担保 · AI 参与 · 商标 · 维护频率 · 致谢与许可</summary>
+
+- **无担保（使用风险自担）**：本仓库及其构建产物按「现状」提供，不附带任何明示或暗示的担保（包括但不限于可用性、稳定性、数据完整性）。使用本仓库任何内容产生的风险与后果由使用者自行承担，请自行评估并做好数据备份。
+- **AI 参与声明**：本 fork 的部分改动由 AI 助理辅助完成，提交信息中以 `[AI-Assisted]` 标注，并经维护者审阅后提交。AI 辅助的代码可能仍有缺陷，请自行判断是否使用。
+- **与官方项目的区别**：本项目与 Mojang Studios / Microsoft 无关联，Minecraft 是 Mojang Studios 的商标；上游项目及其作者不对本仓库的任何改动负责；本 fork 的构建产物与官方构建互不兼容。
+- **维护频率**：本仓库由个人在业余时间维护，更新与维护频率可能很低，上游同步、Bug 修复和版本发布**均不保证及时**。
+- **致谢**：谨向 [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher)、[HMCL](https://github.com/HMCL-dev/HMCL) 与 [PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher) 的开发者及贡献者致谢；上游代码版权归原作者所有。
+- **许可证**：沿用上游的 [GPL-3.0](./LICENSE)。
+
+</details>
+
+---
+
 <div align="center">
     <img width="75" src="/FCL/src/main/res/drawable/img_app.png"></img>
 </div>
@@ -18,31 +45,6 @@
 
 🌍 **语言**  
 简体中文 | [English](./README_EN.md) | [Русский язык](./README_RU.md)
-
----
-
-## ⚠️ 免责声明 · 本 fork 说明
-
-> **本仓库是 [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher) 的非官方第三方修改版（fork），与 FCL-Team 官方项目没有任何隶属、合作或授权关系，也不代表官方立场。**
-
-- **无担保（使用风险自担）**：本仓库及其构建产物按「现状」提供，不附带任何明示或暗示的担保（包括但不限于可用性、稳定性、数据完整性）。使用本仓库任何内容产生的风险与后果由使用者自行承担，请自行评估并做好数据备份。
-- **AI 参与声明**：本 fork 的部分改动由 AI 助理辅助完成，提交信息中以 `[AI-Assisted]` 标注，并经维护者审阅后提交。AI 辅助的代码可能仍有缺陷，请自行判断是否使用。
-- **与官方项目的区别**：本项目与 Mojang Studios / Microsoft 无任何关联，Minecraft 是 Mojang Studios 的商标。上游项目及其作者不对本仓库的任何改动负责。本 fork 的构建产物与官方构建互不兼容。
-- **问题反馈请分清归属**：官方原版功能的问题请反馈给[上游仓库](https://github.com/FCL-Team/FoldCraftLauncher/issues)；由本 fork 的改动引起的问题（Mali GPU 适配、去除推广弹窗等）请反馈到[本仓库 issues](https://github.com/3d5028/FoldCraftLauncher/issues)。请勿把本仓库的问题提给官方。
-- **维护频率**：本仓库由个人在业余时间维护，更新与维护频率可能很低，上游同步、Bug 修复和版本发布**均不保证及时**。
-- **对上游的改动（简要）**：全部改动集中在 `adapt/mali-vulkan-shim` 分支（见[提交历史](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim)），会随上游同步持续更新；`main` 分支对上游保持同步，仅额外携带 fork 的 CI 工作流（GitHub 的 `workflow_run` 只认默认分支上的工作流文件，自动预发布依赖它）。当前主要改动：
-  - 为 MediaTek 天玑 9200+（Mali-G715-Immortalis）补齐 Vulkan 驱动缺失的 `push_descriptor` 与 descriptor `divisor` 能力（`vkshim.c`）——自 [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399) 起的一组提交；含影子描述符集按提交代际批量回收与 push 热路径单锁快路等性能优化（[`d291bb59`](https://github.com/3d5028/FoldCraftLauncher/commit/d291bb59)），以及修复游戏写 `options.txt` 的半截快照被采纳； 预发布（fordebug）构建的 native 代码以 `-O3` 编译（`CMakeLists.txt` 为 Debug 配置补优化，修复 debuggable 构建默认 -O0 导致 vkshim 等每帧热路径变慢的问题）；
-  - 移除启动时的夸克网盘推广弹窗——[`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130)；
-  - 包名与签名：正式版包名为 `com.tungsten.fcl.fork`，预发布版为 `com.tungsten.fcl.fork.debug`，均可与官方版 `com.tungsten.fcl` 共存；本 fork 使用独立签名证书（私钥不入库，仅存于 CI secrets），因此不能与官方版互相覆盖安装；
-  - CI：分支构建成功后自动发布 `1.3.5.x-<短提交哈希>` 的预发布构建；打 tag 构建则发布正式版（均含 APK）。
-- **致谢**：谨向 [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher)、[HMCL](https://github.com/HMCL-dev/HMCL) 与 [PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher) 的开发者及贡献者致谢；上游代码版权归原作者所有。
-- **许可证**：沿用上游的 [GPL-3.0](./LICENSE) 许可证。
-
----
-
-## 📄 以下为原项目 README 原文
-
-> 以下内容为 [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher) 的 README 原文（未作修改）；其中「我们」「本团队」等表述均指上游项目，与本 fork 无关。
 
 > 你说得对，但是[「FoldCraft Launcher」](https://github.com/FCL-Team/FoldCraftLauncher)是由[FCL-Team](https://github.com/FCL-Team)基于[HMCL](https://github.com/HMCL-dev/HMCL)的核心功能，使用[PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher)后端开发的[Minecraft](https://www.minecraft.net/) [Java](https://baike.baidu.com/item/Java%E5%B9%B3%E5%8F%B0/3793459)版启动器。启动器运行在一个被称作[「安卓」](https://baike.baidu.com/item/android/60243)的系统，在这里，被系统选中的人将被授予「JVM」，导引[Java](https://baike.baidu.com/item/Java%E5%B9%B3%E5%8F%B0/3793459)之力。你将扮演一位名为「小白」的神秘用户，在自由的使用中安装不同版本、各有千秋独特的[模组](https://baike.baidu.com/item/%E6%A8%A1%E7%BB%84/58377440)，和它们一起运行，找出崩溃闪退的原因，同时逐步发掘「xxException:」的真相。
 
