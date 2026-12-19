@@ -3,7 +3,7 @@
 
 ### About this fork
 
-- **Where the changes live**: all on the [`adapt/mali-vulkan-shim`](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim) branch (updated along with upstream syncing); `main` mirrors upstream and additionally carries only the fork CI workflows.
+- **Where the changes live**: all on the [`adapt/gpu-compat`](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/gpu-compat) branch (updated along with upstream syncing); `main` mirrors upstream and additionally carries only the fork CI workflows.
 - **Main changes**
   - Adds the Vulkan `push_descriptor` and descriptor `divisor` capabilities missing from MediaTek Dimensity 9200+ (Mali-G715-Immortalis) drivers (`vkshim.c`, a series of commits starting from [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399)): batched generational reclamation of shadow descriptor sets and a single-lock fast path for push calls ([`d291bb59`](https://github.com/3d5028/FoldCraftLauncher/commit/d291bb59)); fixes acceptance of half-written `options.txt` snapshots; pre-release (`fordebug`) native code is compiled with `-O3`;
   - Removes the Quark cloud-drive promotional popup on launch — [`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130).

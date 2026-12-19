@@ -3,7 +3,7 @@
 
 ### Об этом форке
 
-- **Где находятся изменения**: все в ветке [`adapt/mali-vulkan-shim`](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim) (обновляется вместе с синхронизацией upstream); ветка `main` повторяет upstream и дополнительно содержит только CI-воркфлоу форка.
+- **Где находятся изменения**: все в ветке [`adapt/gpu-compat`](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/gpu-compat) (обновляется вместе с синхронизацией upstream); ветка `main` повторяет upstream и дополнительно содержит только CI-воркфлоу форка.
 - **Основные изменения**
   - Добавлены отсутствующие в драйверах MediaTek Dimensity 9200+ (Mali-G715-Immortalis) возможности Vulkan `push_descriptor` и `descriptor divisor` (`vkshim.c`, серия коммитов начиная с [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399)): пакетная переработка теневых дескрипторных наборов по поколениям и быстрый путь push с одной блокировкой ([`d291bb59`](https://github.com/3d5028/FoldCraftLauncher/commit/d291bb59)); исправлен приём недописанных снимков `options.txt`; нативные библиотеки предрелизных сборок (`fordebug`) компилируются с `-O3`;
   - Удалено рекламное окно Quark при запуске — [`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130).

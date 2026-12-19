@@ -3,7 +3,7 @@
 
 ### 本 fork 说明
 
-- **改动在哪**：全部位于 [`adapt/mali-vulkan-shim`](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/mali-vulkan-shim) 分支（随上游同步更新）；`main` 镜像上游，只额外携带 fork 的 CI 工作流。
+- **改动在哪**：全部位于 [`adapt/gpu-compat`](https://github.com/3d5028/FoldCraftLauncher/commits/adapt/gpu-compat) 分支（随上游同步更新）；`main` 镜像上游，只额外携带 fork 的 CI 工作流。
 - **主要改动**
   - 为天玑 9200+（Mali-G715-Immortalis）补齐 Vulkan 驱动缺失的 `push_descriptor` 与 descriptor `divisor`（`vkshim.c`，自 [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399) 起一组提交）：影子描述符集按提交代际批量回收与 push 热路径单锁快路（[`d291bb59`](https://github.com/3d5028/FoldCraftLauncher/commit/d291bb59)）；修复游戏写 `options.txt` 的半截快照被采纳；预发布（fordebug）构建的 native 代码以 `-O3` 编译；
   - 移除启动时的夸克网盘推广弹窗——[`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130)。
