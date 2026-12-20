@@ -4,6 +4,7 @@ import android.content.Context
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.toColorInt
+import androidx.core.view.isVisible
 import com.mio.device.VulkanCapabilities
 import com.mio.device.VulkanDependency
 import com.mio.device.VulkanRequirements
@@ -26,6 +27,9 @@ class VulkanCheckDialog(
     private val useCustomDriver: Boolean,
     private val driverName: String?,
     private val onConfirm: (() -> Unit)? = null,
+    private val onSwitchOpenGl: (() -> Unit)? = null,
+    /** 当前启动的版本不受支持时才展示「改用 OpenGL」动作（仅检测结果展示时传 false） */
+    private val showOpenGlAlternative: Boolean = false,
 ) : FCLDialog(context) {
 
     /** 缺失条目的警示红 */
@@ -41,6 +45,11 @@ class VulkanCheckDialog(
         binding.confirm.setOnClickListener {
             dismiss()
             onConfirm?.invoke()
+        }
+        binding.switchOpengl.isVisible = showOpenGlAlternative && onSwitchOpenGl != null
+        binding.switchOpengl.setOnClickListener {
+            dismiss()
+            onSwitchOpenGl?.invoke()
         }
         fillContent(binding)
     }
