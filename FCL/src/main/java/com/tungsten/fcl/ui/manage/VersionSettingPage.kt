@@ -233,12 +233,24 @@ class VersionSettingPage(
         loadVulkanCheckSummary()
     }
 
-    /** 读取检测缓存，刷新「检测 Vulkan」行的摘要展示 */
+    /**
+     * 读取检测缓存，刷新「检测 Vulkan」行的摘要展示：
+     * 缓存与当前驱动状态不一致（切换过驱动类型或驱动库）时结论已失效，按未检测展示；
+     * 缓存存在但未读到 Vulkan 版本表示上次检测加载失败，与检测后展示的结论保持一致
+     */
     private fun loadVulkanCheckSummary() {
         activity.lifecycleScope.launch {
-            val apiVersion = VulkanCheckManager.loadRecord()?.apiVersion.orEmpty()
-            adapter.vulkanCheckSummary = apiVersion.ifEmpty {
-                context.getString(R.string.settings_fcl_vulkan_check_not_checked)
+            val useCustomDriver = !lastVersionSetting.isVKDriverSystem
+            val driver = if (useCustomDriver) {
+                driverList.find { it.driver == lastVersionSetting.driver } ?: driverList.first()
+            } else null
+            val record = VulkanCheckManager.loadRecord()?.takeIf {
+                VulkanCheckManager.isRecordMatched(it, useCustomDriver, driver)
+            }
+            adapter.vulkanCheckSummary = when {
+                record == null -> context.getString(R.string.settings_fcl_vulkan_check_not_checked)
+                record.apiVersion.isEmpty() -> context.getString(R.string.vulkan_check_profile_unsupport)
+                else -> record.apiVersion
             }
             Schedulers.androidUIThread().execute {
                 adapter.refreshRow(VersionSettingTag.EDIT_VULKAN_CHECK)
@@ -463,6 +475,8 @@ class VersionSettingPage(
                     versionSetting.driver = driver
                     selected = driverList[position]
                     adapter.refreshRow(VersionSettingTag.EDIT_DRIVER)
+                    // 驱动库变了，原检测结论不再对应当前驱动，同步刷新摘要
+                    loadVulkanCheckSummary()
                 }
             }
 
@@ -516,6 +530,8 @@ class VersionSettingPage(
                 }
                 // 仅增删随开关显隐的驱动行，不触发全量重绑，保留开关自身的滑动动画
                 adapter.updateVulkanDriverRow()
+                // 系统驱动 / 自定义驱动切换后原检测结论不再对应当前驱动，同步刷新摘要
+                loadVulkanCheckSummary()
             }
 
             else -> {}

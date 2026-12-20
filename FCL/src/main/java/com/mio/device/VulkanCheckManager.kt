@@ -140,25 +140,40 @@ object VulkanCheckManager {
     }
 
     /**
-     * 按缓存评估指定版本的 Vulkan 支持，缓存缺失或与当前驱动状态不一致时返回 [VulkanEnsureResult.NEED_CHECK]
+     * 判断缓存记录是否对应当前驱动状态（检测器版本、驱动类型与具体驱动一致）；
+     * 一致时设备能力不变，记录中的版本号、支持范围与 shim 需求均可直接沿用
      */
-    suspend fun ensureSupported(gameVersion: String, useCustomDriver: Boolean, driver: DriverPlugin.Driver?): VulkanEnsureResult {
-        val mcVersion = normalizeMcVersion(gameVersion)
+    fun isRecordMatched(record: VulkanCheckRecord?, useCustomDriver: Boolean, driver: DriverPlugin.Driver?): Boolean {
+        if (record == null) return false
         val path = if (useCustomDriver) driver?.path.orEmpty() else ""
         val lib = if (useCustomDriver) driver?.lib.orEmpty() else ""
         val gpu = if (useCustomDriver) driver?.gpu.orEmpty() else ""
-        val record = loadRecord()?.takeIf { last ->
-            //检测器版本、驱动状态一致时设备能力不变，直接按已支持的版本范围判定
-            last.version == VulkanRequirements.VULKAN_REQUIREMENTS_VERSION &&
-                    last.useCustomDriver == useCustomDriver && last.driverPath == path &&
-                    last.driverLib == lib && last.driverGpu == gpu
-        } ?: run {
+        return record.version == VulkanRequirements.VULKAN_REQUIREMENTS_VERSION &&
+                record.useCustomDriver == useCustomDriver &&
+                record.driverPath == path && record.driverLib == lib && record.driverGpu == gpu
+    }
+
+    /**
+     * 不执行检测，仅按当前驱动状态从缓存恢复 vkshim 开关；
+     * 启动前校验被跳过（版本设置关闭了 Vulkan 兼容性检测）时也要调用，
+     * 否则 [needsVulkanShim] 会停留在进程默认值 false，漏掉设备所需的 shim
+     */
+    suspend fun restoreShimState(useCustomDriver: Boolean, driver: DriverPlugin.Driver?) {
+        val record = loadRecord()?.takeIf { isRecordMatched(it, useCustomDriver, driver) }
+        needsVulkanShim = record != null && (record.needsDivisorShim || record.needsFillModeEmulation)
+    }
+
+    /**
+     * 按缓存评估指定版本的 Vulkan 支持，缓存缺失或与当前驱动状态不一致时返回 [VulkanEnsureResult.NEED_CHECK]
+     */
+    suspend fun ensureSupported(gameVersion: String, useCustomDriver: Boolean, driver: DriverPlugin.Driver?): VulkanEnsureResult {
+        val record = loadRecord()?.takeIf { isRecordMatched(it, useCustomDriver, driver) } ?: run {
             //无与当前驱动状态一致的记录，shim 门控回到安全侧（不启用）
             needsVulkanShim = false
             return VulkanEnsureResult.NEED_CHECK
         }
         needsVulkanShim = record.needsDivisorShim || record.needsFillModeEmulation
-        return if (record.isSupported(mcVersion)) VulkanEnsureResult.SUPPORTED else VulkanEnsureResult.UNSUPPORTED
+        return if (record.isSupported(normalizeMcVersion(gameVersion))) VulkanEnsureResult.SUPPORTED else VulkanEnsureResult.UNSUPPORTED
     }
 
     suspend fun loadRecord(): VulkanCheckRecord? {

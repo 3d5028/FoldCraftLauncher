@@ -984,6 +984,13 @@ class MainActivity : FCLActivity(), OnSelectListener, View.OnClickListener {
             }
             val versionSetting = profile.getVersionSetting(launchId)
             if (versionSetting.isNotCheckVulkan) {
+                // 禁用 Vulkan 兼容性检测只是跳过检测与提示，设备所需的 vkshim 仍须按缓存恢复
+                val useCustomDriver = !versionSetting.isVKDriverSystem
+                val driver = if (useCustomDriver) {
+                    DriverPlugin.driverList.find { it.driver == versionSetting.driver }
+                        ?: DriverPlugin.driverList[0]
+                } else null
+                VulkanCheckManager.restoreShimState(useCustomDriver, driver)
                 doLaunchVersion(profile, versionId)
                 return@launch
             }
