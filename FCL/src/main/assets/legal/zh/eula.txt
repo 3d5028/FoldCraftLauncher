@@ -2,6 +2,11 @@ Fold Craft Launcher 用户协议
 
 版本：2
 更新日期：2026 年 10 月 23 日
+【Fork 特别说明】
+
+本构建是 Fold Craft Launcher 的非官方第三方修改版（fork），由个人基于上游源码适配特定硬件而维护，与 FCL-Team 无隶属或授权关系。以下协议正文中提及的 FCL-Team 及其服务，均指上游官方项目；本 fork 的构建、分发与维护由 fork 维护者承担，相关免责与责任限制条款同样适用于 fork 维护者。本 fork 遵循 GPL-3.0 发布，源代码与问题反馈：
+https://github.com/3d5028/FoldCraftLauncher
+
 
 欢迎使用 Fold Craft Launcher（以下简称“FCL”）。FCL 是由 FCL-Team 开发的免费开源 Minecraft Java 版启动器。请在使用 FCL 前仔细阅读本协议和《隐私政策》。点击“同意并继续”，即表示你已阅读、理解并同意本协议和《隐私政策》的全部内容。如果你不同意，请不要使用 FCL。
 

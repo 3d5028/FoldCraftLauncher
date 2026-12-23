@@ -2,6 +2,11 @@ Fold Craft Launcher Privacy Policy
 
 Version: 2
 Last updated: October 23, 2026
+[Fork Notice]
+
+This build is an unofficial third-party modification (fork) of Fold Craft Launcher, maintained by an individual and not affiliated with FCL-Team. This fork adds no new data collection: data handling is identical to upstream; the update check connects to the public version information published by FCL-Team on GitHub/Gitee. Source code and feedback:
+https://github.com/3d5028/FoldCraftLauncher
+
 
 Fold Craft Launcher ("FCL") is an open-source launcher for Minecraft: Java Edition developed by FCL-Team. We care about your privacy. This policy explains what information FCL processes, why it does so, where the information is sent, and how you can manage it. Please read it carefully before using FCL.
 

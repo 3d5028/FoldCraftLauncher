@@ -2,6 +2,11 @@ Fold Craft Launcher 私隱政策
 
 版本：2
 更新日期：2026 年 10 月 23 日
+【Fork 特別說明】
+
+本建置是 Fold Craft Launcher 的非官方第三方修改版（fork），由個人維護，與 FCL-Team 無隸屬關係。本 fork 不新增任何資料收集：資料處理方式與上游一致；更新檢查功能會連線上游 FCL-Team 在 GitHub/Gitee 上的公開版本資訊。本 fork 的原始碼與回報管道：
+https://github.com/3d5028/FoldCraftLauncher
+
 
 Fold Craft Launcher（以下簡稱「FCL」）是由 FCL-Team 開發的開源 Minecraft Java 版啟動器。我們重視你的私隱。本政策說明 FCL 會處理哪些資料、為何處理、這些資料會傳送到哪裏，以及你可以如何管理它們。請在使用 FCL 前仔細閱讀。
 
