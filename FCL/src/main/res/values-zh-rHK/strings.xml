@@ -886,7 +886,7 @@
     <string name="update_checking">正在檢查更新</string>
     <string name="update_check_failed">無法檢測更新</string>
     <string name="update_date">日期：%s</string>
-    <string name="update_description">描述：\n%s</string>
+    <string name="update_description">描述（来自上游 FCL-Team，非本分支更新）：\n%s</string>
     <string name="update_exist">檢測到可更新嘅版本</string>
     <string name="update_failed">無法下載最新版，請重試或從網盤下載。</string>
     <string name="update_ignore">忽略此版本</string>
