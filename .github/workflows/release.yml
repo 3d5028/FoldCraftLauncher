@@ -105,3 +105,17 @@ jobs:
           body_path: NOTES.md
           files: apks/**/*.apk
           fail_on_unmatched_files: true
+
+      # 滚动清理：预发布（每个 638–970MB）只留最近 3 个，其余连同 tag 一起删除，
+      # 避免旧 APK 长期堆积被 GitHub 视为过量占用存储/带宽（见 AUP 第 9 条）。
+      - name: Prune old prereleases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isPrerelease,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | map(select(.isPrerelease)) | .[3:] | .[].tagName' |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            echo "Pruned old prerelease $tag"
+          done

@@ -74,4 +74,5 @@ jobs:
         with:
           name: app-${{matrix.arch}}
           path: FCL/build/outputs/apk/*/*
-        #  retention-days: 1
+          # 每次构建的 APK 约 630MB，只留 2 天，避免 artifacts 堆积触发 GitHub 用量限制
+          retention-days: 2
