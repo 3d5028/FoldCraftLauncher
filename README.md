@@ -7,6 +7,7 @@
 - **主要改动**
   - 为天玑 9200+（Mali-G715-Immortalis）补齐 Vulkan 驱动缺失的 `push_descriptor` 与 descriptor `divisor`（`vkshim.c`，自 [`0f1de399`](https://github.com/3d5028/FoldCraftLauncher/commit/0f1de399) 起一组提交）：影子描述符集按提交代际批量回收与 push 热路径单锁快路（[`d291bb59`](https://github.com/3d5028/FoldCraftLauncher/commit/d291bb59)）；修复游戏写 `options.txt` 的半截快照被采纳；预发布（fordebug）构建的 native 代码以 `-O3` 编译；
   - 移除启动时的夸克网盘推广弹窗——[`17389130`](https://github.com/3d5028/FoldCraftLauncher/commit/17389130)。
+- **微软账号登录**：未配置自有 `OAUTH_API_KEY` 时，本构建回退使用 Mojang 官方启动器公开的 MSA client_id（`00000000402B5328`，配合 `login.live.com` 旧版端点）。该 ID 不属于本 fork，属社区沿用多年的非正式做法、未获微软官方许可，微软可能随时收紧使其失效——届时请自行注册 Azure 应用并把 client_id 填入 `OAUTH_API_KEY` 环境变量或 `local.properties` 的 `oauth.api.key`。相关风险自担。
 - **包名与签名**：正式版 `com.tungsten.fcl.fork`，预发布版 `com.tungsten.fcl.fork.debug`，均可与官方版 `com.tungsten.fcl` 共存；本 fork 使用独立签名证书（私钥仅存 CI secrets，不入库），不能与官方版互相覆盖安装。
 - **CI**：分支构建成功自动发布 `1.3.5.x-<短提交哈希>` 预发布构建；打 tag 构建发布正式版（均含 APK）。
 - **问题反馈**：fork 改动导致的问题请提[本仓库 issues](https://github.com/3d5028/FoldCraftLauncher/issues)，官方原版功能的问题请提[上游仓库](https://github.com/FCL-Team/FoldCraftLauncher/issues)，请勿把 fork 的问题提给官方。
@@ -17,6 +18,7 @@
 - **无担保（使用风险自担）**：本仓库及其构建产物按「现状」提供，不附带任何明示或暗示的担保（包括但不限于可用性、稳定性、数据完整性）。使用本仓库任何内容产生的风险与后果由使用者自行承担，请自行评估并做好数据备份。
 - **AI 参与声明**：本 fork 的部分改动由 AI 助理辅助完成，提交信息中以 `[AI-Assisted]` 标注，并经维护者审阅后提交。AI 辅助的代码可能仍有缺陷，请自行判断是否使用。
 - **与官方项目的区别**：本项目与 Mojang Studios / Microsoft 无关联，Minecraft 是 Mojang Studios 的商标；上游项目及其作者不对本仓库的任何改动负责；本 fork 的构建产物与官方构建互不兼容。
+- **微软账号登录的第三方依赖**：微软从未给第三方启动器提供官方接入通道，本 fork 回退使用的 client_id 属于 Mojang 官方启动器（社区沿用多年的非正式用法）。若微软调整策略导致微软账号登录失效，本 fork 只能再想办法适配，不承诺修复时间，也不对由此造成的任何影响负责。
 - **维护频率**：本仓库由个人在业余时间维护，更新与维护频率可能很低，上游同步、Bug 修复和版本发布**均不保证及时**。
 - **致谢**：谨向 [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher)、[HMCL](https://github.com/HMCL-dev/HMCL) 与 [PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher) 的开发者及贡献者致谢；上游代码版权归原作者所有。
 - **许可证**：沿用上游的 [GPL-3.0](./LICENSE)。

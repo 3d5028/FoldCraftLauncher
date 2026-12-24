@@ -83,6 +83,8 @@ jobs:
             echo "- 本 fork 使用独立签名证书，不能覆盖安装官方版，官方版也不能覆盖本 fork。"
             echo ""
             echo "> ⚠️ CI 自动发布的构建产物（AI 辅助研究用途），仅供研究学习，使用风险自担。"
+            echo ""
+            echo "> ⚠️ 微软账号登录：未配置通用 OAUTH_API_KEY 时，本构建回退使用 Mojang 官方启动器公开的 client_id（社区沿用多年的非正式做法，未获微软官方授权）。微软若调整策略可能使微软账号登录失效，届时请自行注册 Azure 应用并配置 client_id；相关风险自担。"
           } > NOTES.md
 
       - name: Download artifacts

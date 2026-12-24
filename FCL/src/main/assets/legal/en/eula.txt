@@ -7,6 +7,8 @@ Last updated: October 23, 2026
 This build is an unofficial third-party modification (fork) of Fold Craft Launcher, maintained by an individual to adapt the upstream source to specific hardware, and is not affiliated with or endorsed by FCL-Team. References to FCL-Team and its services below refer to the upstream project; building, distributing and maintaining this fork is done by the fork maintainer, and the disclaimers and limitations of liability below apply equally to the fork maintainer. This fork is released under GPL-3.0. Source code and issue tracker:
 https://github.com/3d5028/FoldCraftLauncher
 
+Microsoft account sign-in: when no own OAUTH_API_KEY is configured, this build falls back to the MSA client_id published by Mojang's official launcher (00000000402B5328, with the legacy login.live.com endpoints) for the device-code flow. That ID does not belong to this fork; using it is an informal practice the community has relied on for years without Microsoft's official blessing, and Microsoft may change its policy so that it stops working at any time, in which case you need to register your own Azure app and configure its client_id. The fork maintainer accepts no liability for any consequence arising from this, including the inability to sign in with a Microsoft account.
+
 
 Welcome to Fold Craft Launcher ("FCL"), a free and open-source launcher for Minecraft: Java Edition developed by FCL-Team. Please read this agreement and the Privacy Policy carefully before using FCL. By tapping "Agree and Continue", you confirm that you have read, understood and agreed to this agreement and the Privacy Policy in full. If you do not agree, do not use FCL.
 
