@@ -34,24 +34,46 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 public class OAuth {
+    /**
+     * Mojang 官方启动器公开的 MSA client_id。微软从未为第三方启动器提供官方接入通道，
+     * 该 ID 被 HMCL、Prism 等启动器沿用多年；v2 的 consumers 端点不认它，只能配合 login.live.com 旧版端点使用。
+     */
+    public static final String LEGACY_CLIENT_ID = "00000000402B5328";
+
     public static final OAuth MICROSOFT = new OAuth(
             "https://login.live.com/oauth20_authorize.srf",
             "https://login.live.com/oauth20_token.srf",
             "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
             "https://login.microsoftonline.com/consumers/oauth2/v2.0/token");
 
+    /** 旧版 MSA 端点，配合 {@link #LEGACY_CLIENT_ID} 使用 */
+    public static final OAuth MICROSOFT_LEGACY = new OAuth(
+            "https://login.live.com/oauth20_authorize.srf",
+            "https://login.live.com/oauth20_token.srf",
+            "https://login.live.com/oauth20_connect.srf",
+            "https://login.live.com/oauth20_token.srf",
+            true);
+
     private final String authorizationURL;
     private final String accessTokenURL;
     private final String deviceCodeURL;
     private final String tokenURL;
+    /** 旧版端点差异：设备码请求需带 response_type=device_code，轮询参数名用 device_code 而非 code */
+    private final boolean legacyDeviceFlow;
     /** 取消标志：UI 线程置位、轮询线程读取，须保证可见性；同一时刻仅支持一次设备码登录 */
     public static volatile boolean IS_CANCELED = false;
 
     public OAuth(String authorizationURL, String accessTokenURL, String deviceCodeURL, String tokenURL) {
+        this(authorizationURL, accessTokenURL, deviceCodeURL, tokenURL, false);
+    }
+
+    public OAuth(String authorizationURL, String accessTokenURL, String deviceCodeURL, String tokenURL,
+                 boolean legacyDeviceFlow) {
         this.authorizationURL = authorizationURL;
         this.accessTokenURL = accessTokenURL;
         this.deviceCodeURL = deviceCodeURL;
         this.tokenURL = tokenURL;
+        this.legacyDeviceFlow = legacyDeviceFlow;
     }
 
     public Result authenticate(GrantFlow grantFlow, Options options) throws AuthenticationException {
@@ -100,8 +122,15 @@ public class OAuth {
     }
 
     private Result authenticateDevice(Options options) throws IOException, InterruptedException, JsonParseException, AuthenticationException {
+        Map<String, String> deviceCodeParams = mapOf(
+                pair("client_id", options.callback.getClientId()),
+                pair("scope", options.scope));
+        if (legacyDeviceFlow) {
+            // login.live.com 旧版端点要求显式 response_type=device_code
+            deviceCodeParams.put("response_type", "device_code");
+        }
         DeviceTokenResponse deviceTokenResponse = HttpRequest.POST(deviceCodeURL)
-                .form(pair("client_id", options.callback.getClientId()), pair("scope", options.scope))
+                .form(deviceCodeParams)
                 .ignoreHttpCode()
                 .retry(5)
                 .getJson(DeviceTokenResponse.class);
@@ -132,7 +161,7 @@ public class OAuth {
                 tokenResponse = HttpRequest.POST(tokenURL)
                         .form(
                                 pair("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                                pair("code", deviceTokenResponse.deviceCode),
+                                pair(legacyDeviceFlow ? "device_code" : "code", deviceTokenResponse.deviceCode),
                                 pair("client_id", options.callback.getClientId()))
                         .ignoreHttpCode()
                         .retry(5)
@@ -169,6 +198,10 @@ public class OAuth {
 
             if (!options.callback.isPublicClient()) {
                 query.put("client_secret", options.callback.getClientSecret());
+            }
+            if (legacyDeviceFlow) {
+                // login.live.com 旧版端点的刷新请求带上 scope，与已知可用的第三方实现保持一致
+                query.put("scope", options.scope);
             }
 
             RefreshResponse response = HttpRequest.POST(tokenURL)

@@ -89,10 +89,24 @@ public class MicrosoftService {
         return profileRepository;
     }
 
+    /** 未配置自有 client_id 时回退到 Mojang 公开 client_id，此时必须走旧版 MSA 端点 */
+    private OAuth getOAuth() {
+        return OAuth.LEGACY_CLIENT_ID.equals(callback.getClientId()) ? OAuth.MICROSOFT_LEGACY : OAuth.MICROSOFT;
+    }
+
+    /**
+     * Xbox Live 的 RpsTicket 前缀随客户端身份类型区分：Azure 应用发的 token 用 d=，
+     * 标题类（title）client_id（如本 fork 回退用的 Mojang 公开 ID）发的 token 用 t=。
+     * 混用会被 Xbox Live 拒绝，必须与当前 client_id 对应。
+     */
+    private String getRpsTicketPrefix() {
+        return OAuth.LEGACY_CLIENT_ID.equals(callback.getClientId()) ? "t=" : "d=";
+    }
+
     public MicrosoftSession authenticate(AccountFactory.ProgressCallback progressCallback) throws AuthenticationException {
         requireNonNull(progressCallback);
         try {
-            OAuth.Result result = OAuth.MICROSOFT.authenticate(OAuth.GrantFlow.DEVICE, new OAuth.Options(SCOPE, callback));
+            OAuth.Result result = getOAuth().authenticate(OAuth.GrantFlow.DEVICE, new OAuth.Options(SCOPE, callback));
             return authenticateViaLiveAccessToken(result.accessToken(), result.refreshToken(), progressCallback);
         } catch (IOException e) {
             throw new ServerDisconnectException(e);
@@ -104,7 +118,7 @@ public class MicrosoftService {
     public MicrosoftSession refresh(MicrosoftSession oldSession, AccountFactory.ProgressCallback progressCallback) throws AuthenticationException {
         requireNonNull(progressCallback);
         try {
-            OAuth.Result result = OAuth.MICROSOFT.refresh(oldSession.getRefreshToken(), new OAuth.Options(SCOPE, callback));
+            OAuth.Result result = getOAuth().refresh(oldSession.getRefreshToken(), new OAuth.Options(SCOPE, callback));
             return authenticateViaLiveAccessToken(result.accessToken(), result.refreshToken(), progressCallback);
         } catch (IOException e) {
             throw new ServerDisconnectException(e);
@@ -143,7 +157,7 @@ public class MicrosoftService {
                     .json(mapOf(
                             pair("Properties",
                                     mapOf(pair("AuthMethod", "RPS"), pair("SiteName", "user.auth.xboxlive.com"),
-                                            pair("RpsTicket", "d=" + liveAccessToken))),
+                                            pair("RpsTicket", getRpsTicketPrefix() + liveAccessToken))),
                             pair("RelyingParty", "http://auth.xboxlive.com"), pair("TokenType", "JWT")))
                     .retry(5)
                     .accept("application/json")

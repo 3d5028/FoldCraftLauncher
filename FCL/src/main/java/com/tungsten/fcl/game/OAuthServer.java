@@ -167,7 +167,10 @@ public final class OAuthServer extends NanoHTTPD implements OAuth.Session {
 
         @Override
         public String getClientId() {
-            return FCLApp.getAppContext().getString(R.string.oauth_api_key);
+            String clientId = FCLApp.getAppContext().getString(R.string.oauth_api_key);
+            // 未配置 OAUTH_API_KEY 时回退到 Mojang 公开的 client_id，保证任意构建都能登录微软账号。
+            // 该 ID 不属于本 fork，属社区沿用多年的非正式做法，微软可能随时收紧，风险自担。
+            return StringUtils.isBlank(clientId) || "null".equals(clientId) ? OAuth.LEGACY_CLIENT_ID : clientId;
         }
 
         @Override
